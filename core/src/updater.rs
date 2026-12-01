@@ -213,6 +213,10 @@ pub fn install(prepared: &Prepared) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::fs::PermissionsExt;
+        // a deb, rpm or arch package puts mochy in /usr/bin, which belongs to the package manager and isn't ours to overwrite
+        if exe.starts_with("/usr/bin") {
+            return Err("Mochy was installed as a package, so grab the new one from the releases page and install it the same way.".into());
+        }
         let next = exe.with_extension("new");
         std::fs::copy(&prepared.path, &next).map_err(|_| "Couldn't put the new version in place.".to_string())?;
         let _ = std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755));

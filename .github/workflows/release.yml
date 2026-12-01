@@ -239,8 +239,106 @@ jobs:
           path: dist/Mochy-*-linux-x64.tar.gz
           if-no-files-found: error
 
+  # deb, rpm and arch packages made from the same linux build, named the way each distro names them so the updater keeps picking the tarball
+  linux-packages:
+    needs: linux-x64
+    runs-on: ubuntu-latest
+    env:
+      NFPM_VERSION: 2.49.0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download the Linux build
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-x64
+          path: dist
+
+      - name: Resolve release version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            raw="$REF_NAME"
+          elif [ -n "$INPUT_VERSION" ]; then
+            raw="$INPUT_VERSION"
+          else
+            raw="0.1.0-dev"
+          fi
+          echo "VERSION=${raw#v}" >> "$GITHUB_ENV"
+
+      # a pinned nfpm, checked against its published checksum before it runs
+      - name: Install nfpm
+        shell: bash
+        run: |
+          base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+          file="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -sSfLO "$base/$file"
+          curl -sSfLO "$base/checksums.txt"
+          grep " $file\$" checksums.txt | sha256sum -c -
+          tar -xzf "$file" nfpm
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Build the deb, rpm and Arch packages
+        shell: bash
+        run: |
+          mkdir -p build/linux dist/packages
+          tar -xzf "dist/Mochy-${VERSION}-linux-x64.tar.gz" -C build/linux --strip-components=1
+          for packager in deb rpm archlinux; do
+            nfpm package --config scripts/nfpm.yaml --packager "$packager" --target dist/packages/
+          done
+          ls -l dist/packages
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/packages/*
+          if-no-files-found: error
+
+  # installs each package on a clean copy of its distro, so a wrong library name fails here instead of on someone's computer
+  linux-packages-check:
+    needs: linux-packages
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: debian:12
+            install: apt-get update && apt-get install -y --no-install-recommends ./packages/*.deb
+          - distro: ubuntu:24.04
+            install: apt-get update && apt-get install -y --no-install-recommends ./packages/*.deb
+          - distro: fedora:latest
+            install: dnf install -y --setopt=install_weak_deps=False ./packages/*.rpm
+          - distro: archlinux:latest
+            install: pacman -Syu --noconfirm && pacman -U --noconfirm ./packages/*.pkg.tar.zst
+    container: ${{ matrix.distro }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Download the packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: packages
+
+      - name: Install Mochy
+        run: ${{ matrix.install }}
+
+      - name: Check it landed and every library it links is there
+        run: |
+          test -x /usr/bin/mochy
+          test -f /usr/share/applications/mochy.desktop
+          test -f /usr/share/pixmaps/mochy.png
+          if ldd /usr/bin/mochy 2>&1 | grep 'not found'; then exit 1; fi
+
   release:
-    needs: [windows, macos, linux-x64]
+    needs: [windows, macos, linux-x64, linux-packages-check]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
