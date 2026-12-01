@@ -1,0 +1,493 @@
+// text shaped by cosmic-text, with glyphs packed into our own atlas so they batch and layer with everything else
+
+use super::geom::Color;
+use cosmic_text::{fontdb, Attrs, Buffer, CacheKey, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Wrap};
+use etagere::{size2, AtlasAllocator};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{mpsc, Arc};
+
+const MASK_ATLAS: u32 = 2048;
+const COLOR_ATLAS: u32 = 1024;
+
+// a layout nobody drew in this many frames is dropped
+const LAYOUT_IDLE_FRAMES: u64 = 600;
+
+// every word is set at -0.04em, which is where inter gets its tight apple look
+const TRACKING: f32 = -0.04;
+
+// inter, the same typeface the phone uses
+static INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/inter_semibold.ttf");
+static INTER_BOLD: &[u8] = include_bytes!("../../assets/fonts/inter_bold.ttf");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Weight {
+    SemiBold,
+    Bold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextStyle {
+    pub size: f32,
+    pub weight: Weight,
+    pub color: Color,
+    pub line_height: f32,
+    pub max_width: Option<f32>,
+    pub align: Align,
+    // letter spacing in em, like css letter-spacing
+    pub tracking: f32,
+    // past this many lines the text ends in an ellipsis, and one line never wraps, like css text-overflow
+    pub max_lines: Option<usize>,
+}
+
+impl TextStyle {
+    pub fn new(size: f32, weight: Weight, color: Color) -> Self {
+        Self { size, weight, color, line_height: 1.25, max_width: None, align: Align::Left, tracking: TRACKING, max_lines: None }
+    }
+
+    pub fn wrap(mut self, width: f32) -> Self {
+        self.max_width = Some(width);
+        self
+    }
+
+    pub fn align(mut self, align: Align) -> Self {
+        self.align = align;
+        self
+    }
+
+    pub fn line_height(mut self, line_height: f32) -> Self {
+        self.line_height = line_height;
+        self
+    }
+
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
+    }
+
+    pub fn tracking(mut self, em: f32) -> Self {
+        self.tracking = em;
+        self
+    }
+
+    pub fn lines(mut self, lines: usize) -> Self {
+        self.max_lines = Some(lines.max(1));
+        self
+    }
+}
+
+pub(crate) struct PlacedGlyph {
+    pub key: CacheKey,
+    pub x: i32,
+    pub y: i32,
+    // the byte it starts at in the text, which wrapped line it's on, and where it sits and how far it advances in scene units
+    pub start: usize,
+    pub line: usize,
+    pub left: f32,
+    pub advance: f32,
+}
+
+pub(crate) struct Laid {
+    pub glyphs: Vec<PlacedGlyph>,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GlyphSlot {
+    pub color: bool,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub left: i32,
+    pub top: i32,
+}
+
+// pixels waiting to be copied into an atlas texture before the frame draws
+pub(crate) struct Upload {
+    pub color: bool,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<u8>,
+}
+
+struct CachedLayout {
+    text: String,
+    laid: Rc<Laid>,
+    last_used: u64,
+}
+
+struct CachedMeasure {
+    len: usize,
+    size: (f32, f32),
+    last_used: u64,
+}
+
+struct CachedMinWidth {
+    len: usize,
+    width: f32,
+    last_used: u64,
+}
+
+pub struct TextSystem {
+    fonts: FontSystem,
+    // background thread loads system fallback fonts so the window opens immediately with embedded inter
+    pending_fonts: Option<mpsc::Receiver<FontSystem>>,
+    swash: SwashCache,
+    mask_alloc: AtlasAllocator,
+    color_alloc: AtlasAllocator,
+    glyphs: HashMap<CacheKey, Option<GlyphSlot>>,
+    masks: HashMap<u64, Option<GlyphSlot>>,
+    layouts: HashMap<u64, CachedLayout>,
+    measures: HashMap<u64, CachedMeasure>,
+    min_widths: HashMap<u64, CachedMinWidth>,
+    pub(crate) uploads: Vec<Upload>,
+    frame: u64,
+    pub shape_misses: u64,
+    pub layout_hits: u64,
+}
+
+impl Default for TextSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextSystem {
+    // loads system fonts up front, for headless snapshots and tests that render immediately
+    pub fn new() -> Self {
+        let mut fonts = FontSystem::new();
+        fonts.db_mut().load_font_data(INTER_SEMIBOLD.to_vec());
+        fonts.db_mut().load_font_data(INTER_BOLD.to_vec());
+        Self::from_fonts(fonts, None)
+    }
+
+    // opens immediately with embedded inter while system fallback fonts (cjk, emoji) load on a background thread
+    pub fn new_fast(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let fonts = FontSystem::new_with_fonts([
+            fontdb::Source::Binary(Arc::new(INTER_SEMIBOLD)),
+            fontdb::Source::Binary(Arc::new(INTER_BOLD)),
+        ]);
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new().name("mochy-fonts".into()).spawn(move || {
+            let mut full = FontSystem::new();
+            full.db_mut().load_font_data(INTER_SEMIBOLD.to_vec());
+            full.db_mut().load_font_data(INTER_BOLD.to_vec());
+            if tx.send(full).is_ok() {
+                wake();
+            }
+        });
+        Self::from_fonts(fonts, Some(rx))
+    }
+
+    fn from_fonts(fonts: FontSystem, pending_fonts: Option<mpsc::Receiver<FontSystem>>) -> Self {
+        Self {
+            fonts,
+            pending_fonts,
+            swash: SwashCache::new(),
+            mask_alloc: AtlasAllocator::new(size2(MASK_ATLAS as i32, MASK_ATLAS as i32)),
+            color_alloc: AtlasAllocator::new(size2(COLOR_ATLAS as i32, COLOR_ATLAS as i32)),
+            glyphs: HashMap::new(),
+            masks: HashMap::new(),
+            layouts: HashMap::new(),
+            measures: HashMap::new(),
+            min_widths: HashMap::new(),
+            uploads: Vec::new(),
+            frame: 0,
+            shape_misses: 0,
+            layout_hits: 0,
+        }
+    }
+
+    // swaps in the full system font set once the background scan finishes, true when it landed
+    pub fn poll_fonts(&mut self) -> bool {
+        let Some(rx) = &self.pending_fonts else { return false };
+        match rx.try_recv() {
+            Ok(full) => {
+                self.fonts = full;
+                self.pending_fonts = None;
+                // font ids change between databases, so clear cached shapes and rasterized glyphs once
+                self.layouts.clear();
+                self.measures.clear();
+                self.min_widths.clear();
+                self.glyphs.clear();
+                self.masks.clear();
+                self.mask_alloc.clear();
+                self.color_alloc.clear();
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_fonts = None;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    pub fn measure(&mut self, text: &str, style: &TextStyle) -> (f32, f32) {
+        let key = layout_key(text, style, 1.0);
+        if let Some(cached) = self.measures.get_mut(&key) {
+            if cached.len == text.len() {
+                cached.last_used = self.frame;
+                self.layout_hits += 1;
+                return cached.size;
+            }
+        }
+        let size = self.shape_metrics(text, style);
+        self.measures.insert(key, CachedMeasure { len: text.len(), size, last_used: self.frame });
+        size
+    }
+
+    // widest word of wrapping text for css min-content, cached per whole string instead of splitting every frame
+    pub fn measure_min_width(&mut self, text: &str, style: &TextStyle) -> f32 {
+        let key = layout_key(text, style, 0.0);
+        if let Some(cached) = self.min_widths.get_mut(&key) {
+            if cached.len == text.len() {
+                cached.last_used = self.frame;
+                self.layout_hits += 1;
+                return cached.width;
+            }
+        }
+        let mut flat = style.clone();
+        flat.max_width = None;
+        // japanese, chinese and korean break between any two characters like css, otherwise a line with no spaces counts as one long word and won't wrap
+        let units: Vec<&str> = text.split_whitespace().flat_map(break_units).collect();
+        let widest = units.into_iter().map(|unit| self.measure(unit, &flat).0).fold(0.0f32, f32::max);
+        self.min_widths.insert(key, CachedMinWidth { len: text.len(), width: widest, last_used: self.frame });
+        widest
+    }
+
+    pub(crate) fn mask_size(&self) -> u32 {
+        MASK_ATLAS
+    }
+
+    pub(crate) fn color_size(&self) -> u32 {
+        COLOR_ATLAS
+    }
+
+    pub(crate) fn layout(&mut self, text: &str, style: &TextStyle, scale: f32) -> Rc<Laid> {
+        let key = layout_key(text, style, scale);
+        if let Some(cached) = self.layouts.get_mut(&key) {
+            if cached.text == text {
+                cached.last_used = self.frame;
+                self.layout_hits += 1;
+                return cached.laid.clone();
+            }
+        }
+        self.shape_misses += 1;
+        let laid = Rc::new(self.shape(text, style, scale));
+        self.layouts.insert(key, CachedLayout { text: text.to_string(), laid: laid.clone(), last_used: self.frame });
+        laid
+    }
+
+    // where a glyph sits in the atlas, drawn the first time it's asked for, none for blank ones like spaces
+    pub(crate) fn glyph(&mut self, key: CacheKey) -> Option<GlyphSlot> {
+        if let Some(slot) = self.glyphs.get(&key) {
+            return *slot;
+        }
+        let slot = self.rasterize(key);
+        self.glyphs.insert(key, slot);
+        slot
+    }
+
+    // a mask of our own (an icon) kept in the glyph atlas under key, drawn by raster the first time it's asked for
+    pub(crate) fn custom_mask(&mut self, key: u64, w: u32, h: u32, raster: impl FnOnce() -> Vec<u8>) -> Option<GlyphSlot> {
+        if let Some(slot) = self.masks.get(&key) {
+            return *slot;
+        }
+        let slot = if w == 0 || h == 0 {
+            None
+        } else {
+            self.allocate(false, w, h).map(|(x, y)| {
+                self.uploads.push(Upload { color: false, x, y, w, h, data: raster() });
+                GlyphSlot { color: false, x, y, w, h, left: 0, top: 0 }
+            })
+        };
+        self.masks.insert(key, slot);
+        slot
+    }
+
+    pub fn cached_layouts(&self) -> usize {
+        self.layouts.len()
+    }
+
+    pub(crate) fn end_frame(&mut self) {
+        self.frame += 1;
+        // prune idle cache entries once a second instead of scanning every hashmap every frame
+        if !self.frame.is_multiple_of(60) {
+            return;
+        }
+        let frame = self.frame;
+        self.layouts.retain(|_, l| frame - l.last_used < LAYOUT_IDLE_FRAMES);
+        self.measures.retain(|_, m| frame - m.last_used < LAYOUT_IDLE_FRAMES);
+        self.min_widths.retain(|_, m| frame - m.last_used < LAYOUT_IDLE_FRAMES);
+    }
+
+    // measures text without building a placed-glyph vec, so layout probes stay light
+    fn shape_metrics(&mut self, text: &str, style: &TextStyle) -> (f32, f32) {
+        self.shape_misses += 1;
+        let metrics = Metrics::new(style.size, style.size * style.line_height);
+        let mut buffer = Buffer::new(&mut self.fonts, metrics);
+        let single = style.max_lines == Some(1);
+        buffer.set_wrap(if style.max_width.is_some() && !single { Wrap::WordOrGlyph } else { Wrap::None });
+        buffer.set_size(style.max_width, None);
+        if let (Some(lines), Some(_)) = (style.max_lines, style.max_width) {
+            buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(lines)));
+        }
+        let weight = match style.weight {
+            Weight::SemiBold => cosmic_text::Weight::SEMIBOLD,
+            Weight::Bold => cosmic_text::Weight::BOLD,
+        };
+        let attrs = Attrs::new().family(Family::Name("Inter")).weight(weight).letter_spacing(style.tracking);
+        let align = match style.align {
+            Align::Left => None,
+            Align::Center => Some(cosmic_text::Align::Center),
+            Align::Right => Some(cosmic_text::Align::Right),
+        };
+        buffer.set_text(text, &attrs, Shaping::Advanced, align);
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        let (mut width, mut height) = (0.0f32, 0.0f32);
+        for run in buffer.layout_runs() {
+            width = width.max(run.line_w);
+            height = height.max(run.line_top + run.line_height);
+        }
+        (width, height)
+    }
+
+    fn shape(&mut self, text: &str, style: &TextStyle, scale: f32) -> Laid {
+        let metrics = Metrics::new(style.size, style.size * style.line_height);
+        let mut buffer = Buffer::new(&mut self.fonts, metrics);
+        let single = style.max_lines == Some(1);
+        buffer.set_wrap(if style.max_width.is_some() && !single { Wrap::WordOrGlyph } else { Wrap::None });
+        buffer.set_size(style.max_width, None);
+        if let (Some(lines), Some(_)) = (style.max_lines, style.max_width) {
+            buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(lines)));
+        }
+        let weight = match style.weight {
+            Weight::SemiBold => cosmic_text::Weight::SEMIBOLD,
+            Weight::Bold => cosmic_text::Weight::BOLD,
+        };
+        let attrs = Attrs::new().family(Family::Name("Inter")).weight(weight).letter_spacing(style.tracking);
+        let align = match style.align {
+            Align::Left => None,
+            Align::Center => Some(cosmic_text::Align::Center),
+            Align::Right => Some(cosmic_text::Align::Right),
+        };
+        buffer.set_text(text, &attrs, Shaping::Advanced, align);
+        buffer.shape_until_scroll(&mut self.fonts, false);
+
+        let mut glyphs = Vec::new();
+        let (mut width, mut height) = (0.0f32, 0.0f32);
+        for (line, run) in buffer.layout_runs().enumerate() {
+            width = width.max(run.line_w);
+            height = height.max(run.line_top + run.line_height);
+            let baseline = (run.line_y * scale).round() as i32;
+            for g in run.glyphs {
+                let physical = g.physical((0.0, 0.0), scale);
+                glyphs.push(PlacedGlyph { key: physical.cache_key, x: physical.x, y: physical.y + baseline, start: g.start, line, left: g.x, advance: g.w });
+            }
+        }
+        Laid { glyphs, width, height }
+    }
+
+    fn rasterize(&mut self, key: CacheKey) -> Option<GlyphSlot> {
+        let image = self.swash.get_image_uncached(&mut self.fonts, key)?;
+        let (w, h) = (image.placement.width, image.placement.height);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let color = matches!(image.content, SwashContent::Color);
+        let data = match image.content {
+            SwashContent::Mask => image.data,
+            // the gpu blends premultiplied, emoji come straight
+            SwashContent::Color => premultiply(image.data),
+            // we never ask for subpixel masks, but if one comes its first channel still reads as coverage
+            SwashContent::SubpixelMask => image.data.chunks(4).map(|p| p[0]).collect(),
+        };
+        let (x, y) = self.allocate(color, w, h)?;
+        self.uploads.push(Upload { color, x, y, w, h, data });
+        Some(GlyphSlot { color, x, y, w, h, left: image.placement.left, top: image.placement.top })
+    }
+
+    // a pixel of gap around each glyph keeps bilinear reads from bleeding into its neighbour
+    fn allocate(&mut self, color: bool, w: u32, h: u32) -> Option<(u32, u32)> {
+        let alloc = if color { &mut self.color_alloc } else { &mut self.mask_alloc };
+        let size = size2(w as i32 + 2, h as i32 + 2);
+        if let Some(a) = alloc.allocate(size) {
+            return Some((a.rectangle.min.x as u32 + 1, a.rectangle.min.y as u32 + 1));
+        }
+        // the atlas is full so it starts over, and anything already placed this frame redraws right on the next one
+        alloc.clear();
+        self.glyphs.retain(|_, slot| slot.is_some_and(|s| s.color != color));
+        if !color {
+            self.masks.clear();
+        }
+        let a = alloc.allocate(size)?;
+        Some((a.rectangle.min.x as u32 + 1, a.rectangle.min.y as u32 + 1))
+    }
+}
+
+// the pieces a word can break into, each cjk character alone and everything else kept together
+fn break_units(word: &str) -> Vec<&str> {
+    let cjk = |c: char| matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF);
+    let mut out = Vec::new();
+    let mut run_start = None;
+    for (at, c) in word.char_indices() {
+        if cjk(c) {
+            if let Some(s) = run_start.take() {
+                out.push(&word[s..at]);
+            }
+            out.push(&word[at..at + c.len_utf8()]);
+        } else if run_start.is_none() {
+            run_start = Some(at);
+        }
+    }
+    if let Some(s) = run_start {
+        out.push(&word[s..]);
+    }
+    out
+}
+
+fn layout_key(text: &str, style: &TextStyle, scale: f32) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h = (*h ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    };
+    // hash text in 8-byte chunks, then trailing bytes, much faster than siphash on hot layout probes
+    let bytes = text.as_bytes();
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        mix(&mut h, u64::from_ne_bytes(chunk.try_into().unwrap()));
+    }
+    let mut tail = 0u64;
+    for (i, &b) in chunks.remainder().iter().enumerate() {
+        tail |= (b as u64) << (i * 8);
+    }
+    mix(&mut h, tail ^ (bytes.len() as u64).rotate_left(32));
+    mix(&mut h, style.size.to_bits() as u64 | ((style.line_height.to_bits() as u64) << 32));
+    mix(&mut h, style.tracking.to_bits() as u64 | ((scale.to_bits() as u64) << 32));
+    mix(&mut h, style.max_width.map_or(u64::MAX, |w| w.to_bits() as u64));
+    let flags = (style.weight as u64) | ((style.align as u64) << 2) | (style.max_lines.map_or(0, |n| n as u64 + 1) << 8);
+    mix(&mut h, flags);
+    h ^ (h >> 32)
+}
+
+fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
+    for p in rgba.chunks_mut(4) {
+        let a = p[3] as u32;
+        for c in &mut p[..3] {
+            *c = ((*c as u32 * a + 127) / 255) as u8;
+        }
+    }
+    rgba
+}

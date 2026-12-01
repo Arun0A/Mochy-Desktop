@@ -1,0 +1,75 @@
+// the phone's lyric trailing bloom (BloomAgsl in LyricsGlowLine.kt), plus a thin glow on what's already sung that rises with the sweep
+uniform shader content;
+uniform float2 layerSize;
+uniform float headX;
+uniform float lineTop;
+uniform float lineBottom;
+uniform float lineStart;
+uniform float prevTop;
+uniform float prevBottom;
+uniform float prevEnd;
+uniform float hasPrev;
+uniform float flowDir;
+uniform float bloom;
+uniform float bloomR;
+uniform float bloomLag;
+uniform float bloomSpan;
+uniform float highQuality;
+// the thin glow's strength, where the sweep's lit edge is and the middle of its line, how wide its fade is, and one wrapped line's height
+uniform float rest;
+uniform float sweepX;
+uniform float sweepMid;
+uniform float soft;
+uniform float pitch;
+uniform float allLit;
+
+half4 sampleIn(float2 p) {
+    if (p.x < 0.0 || p.y < 0.0 || p.x > layerSize.x || p.y > layerSize.y) return half4(0.0);
+    return content.eval(p);
+}
+
+// lines above the head's are sung, lines below aren't, and on the head's own line the glow eases in behind the lit edge
+float sungAt(float2 coord) {
+    if (allLit > 0.5) return 1.0;
+    if (coord.y < sweepMid - pitch * 0.5) return 1.0;
+    if (coord.y > sweepMid + pitch * 0.5) return 0.0;
+    return 1.0 - smoothstep(-soft, 0.0, (coord.x - sweepX) * flowDir);
+}
+
+// the bloom's bell, strongest a little behind the head and wrapping onto the line the sweep just left
+float bellAt(float2 coord) {
+    float onCur  = (coord.y < lineTop || coord.y > lineBottom) ? 0.0 : 1.0;
+    float onPrev = (hasPrev < 0.5 || coord.y < prevTop || coord.y > prevBottom) ? 0.0 : 1.0;
+    if (max(onCur, onPrev) <= 0.0) return 0.0;
+
+    float dxCur  = (coord.x - headX) * flowDir;
+    float dxPrev = -((prevEnd - coord.x) + (headX - lineStart)) * flowDir;
+    float dx = onPrev > 0.5 ? dxPrev : dxCur;
+
+    float ba = min(1.0, abs(dx + bloomLag) / max(bloomSpan, 1.0));
+    float bw = 1.0 - ba;
+    return bw * bw * (3.0 - 2.0 * bw);
+}
+
+half4 main(float2 coord) {
+    half4 c = sampleIn(coord);
+
+    float gain = 0.0;
+    if (rest > 0.0) gain += rest * sungAt(coord);
+    if (bloom > 0.0) gain += bloom * bellAt(coord);
+    if (gain <= 0.0) return c;
+
+    half4 b = sampleIn(coord + float2(bloomR, bloomR))
+            + sampleIn(coord + float2(bloomR, -bloomR))
+            + sampleIn(coord + float2(-bloomR, bloomR))
+            + sampleIn(coord + float2(-bloomR, -bloomR));
+    half weight = 0.25;
+    if (highQuality > 0.5) {
+        b += sampleIn(coord + float2(bloomR, 0.0))
+           + sampleIn(coord - float2(bloomR, 0.0))
+           + sampleIn(coord + float2(0.0, bloomR))
+           + sampleIn(coord - float2(0.0, bloomR));
+        weight = 0.125;
+    }
+    return c + b * (gain * weight);
+}
