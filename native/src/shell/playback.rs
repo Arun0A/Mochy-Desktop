@@ -1,0 +1,482 @@
+// what's playing and what's next, picking a song, youtube's radio behind it, endless autoplay, the next song fetched early for gapless and crossfade, and what to do when a song won't play
+
+use super::alert::{Alert, AlertAction};
+use super::settings_prefs::{animated_covers_enabled, autoplay_enabled, crossfade_secs, high_quality_stream, pref_bool, pref_f32};
+use super::{LyricsState, Shell};
+use crate::backend::Playable;
+use mochy_core::youtube::models::{NextResult, SongItem, YTItem};
+use std::collections::HashSet;
+
+// pressing previous this far into a song starts it over instead of going back a song
+const RESTART_AFTER: f64 = 3.0;
+
+// the next song's stream is asked for this long before the current one ends (plus the crossfade)
+const PREFETCH_LEAD: f64 = 30.0;
+
+// autoplay keeps at least this many songs waiting after the one playing
+const AUTOPLAY_AHEAD: usize = 3;
+
+// autoplay gives up after this many answers in a row brought nothing new
+const AUTOPLAY_MISSES: u8 = 3;
+
+// youtube's radio for a song, and where its next page starts
+#[derive(Clone, Default)]
+pub(crate) struct Radio {
+    pub seed: String,
+    pub continuation: Option<String>,
+}
+
+// what autoplay and the stream requests are waiting on
+#[derive(Default)]
+pub(crate) struct PlayQueue {
+    // song ids whose stream was asked for, the one to play now and the one fetched early to follow it
+    pub want_now: Option<String>,
+    pub want_next: Option<String>,
+    // the song the player has been handed to follow on by itself
+    pub queued_id: Option<String>,
+    pub radio: Option<Radio>,
+    pub more_pending: bool,
+    // the queue ran out while more were on their way, so the first new one plays as soon as it lands
+    pub resume_on_more: bool,
+    pub misses: u8,
+    // where the playhead last moved and when, to notice a song that silently stopped
+    pub stall: Option<(f64, f32)>,
+}
+
+impl Shell {
+    // plays a song on its own (or sends it to the remote device when steering one), and youtube's radio fills the queue behind it once it arrives
+    pub fn pick(&mut self, song: SongItem) {
+        if let Some(name) = self.steering_remote_name() {
+            self.backend.link_remote_play(vec![song], 0, 0.0, "replace", None);
+            self.toast(format!("Playing on {name}."));
+            return;
+        }
+        self.backend.next(&song.id);
+        self.play.radio = Some(Radio { seed: song.id.clone(), continuation: None });
+        self.play.more_pending = true;
+        self.play.misses = 0;
+        self.unshuffled = None;
+        self.queue = vec![song];
+        self.play_index(0);
+    }
+
+    // the first song on the home page for snapshots and checks that want something playing, false when the feed has none
+    pub fn pick_first(&mut self) -> bool {
+        let crate::pages::home::Feed::Ready(page) = &self.home.feed else { return false };
+        let first = page.sections.iter().flat_map(|s| s.items.iter()).find_map(|i| match i {
+            YTItem::Song(s) => Some(s.clone()),
+            _ => None,
+        });
+        match first {
+            Some(song) => {
+                self.pick(song);
+                true
+            }
+            None => false,
+        }
+    }
+
+    // plays a whole list from one of its songs (or hands it to the remote device when steering one)
+    pub(crate) fn play_list(&mut self, songs: Vec<SongItem>, index: usize) {
+        if songs.is_empty() {
+            return;
+        }
+        if let Some(name) = self.steering_remote_name() {
+            let idx = index.min(songs.len() - 1);
+            self.backend.link_remote_play(songs, idx, 0.0, "replace", None);
+            self.toast(format!("Playing on {name}."));
+            return;
+        }
+        self.play_list_local(songs, index);
+    }
+
+    // plays a list directly on this computer (used locally and when a paired phone steers this computer)
+    pub(crate) fn play_list_local(&mut self, songs: Vec<SongItem>, index: usize) {
+        if songs.is_empty() {
+            return;
+        }
+        let keep_shuffle = pref_bool(&self.settings, &["playback", "persistentShuffle"], false);
+        self.unshuffled = None;
+        if !keep_shuffle {
+            self.shuffle = false;
+        }
+        // a list carries its own order, and autoplay seeds a radio from its last song once it runs low
+        self.play.radio = None;
+        self.play.more_pending = false;
+        self.play.misses = 0;
+        self.queue = songs;
+        self.play_index(index.min(self.queue.len() - 1));
+        if keep_shuffle && self.shuffle {
+            self.unshuffled = Some(self.queue.clone());
+            self.shuffle_rest();
+        }
+    }
+
+    // the song menu's play next puts the song right after the one playing, in the shuffled order and the original one alike
+    pub(crate) fn play_next(&mut self, song: SongItem) {
+        let at = (self.index + 1).min(self.queue.len());
+        self.queue.insert(at, song.clone());
+        if let Some(original) = self.unshuffled.as_mut() {
+            original.push(song);
+        }
+    }
+
+    pub(crate) fn add_to_queue(&mut self, song: SongItem) {
+        self.queue.push(song.clone());
+        if let Some(original) = self.unshuffled.as_mut() {
+            original.push(song);
+        }
+    }
+
+    // youtube's radio for the playing song takes over everything after it, and the song itself plays on undisturbed
+    pub(crate) fn start_radio(&mut self) {
+        let Some(song) = self.current.clone() else { return };
+        self.backend.next(&song.id);
+        self.play.radio = Some(Radio { seed: song.id.clone(), continuation: None });
+        self.play.more_pending = true;
+        self.play.misses = 0;
+        self.unshuffled = None;
+        self.queue = vec![song];
+        self.index = 0;
+    }
+
+    // shuffles what's after the current song so it keeps playing, and turning it off puts the queue back in order
+    pub(crate) fn set_shuffle(&mut self, on: bool) {
+        if on == self.shuffle {
+            return;
+        }
+        self.shuffle = on;
+        if on {
+            self.unshuffled = Some(self.queue.clone());
+            self.shuffle_rest();
+        } else if let Some(original) = self.unshuffled.take() {
+            let playing = self.current.as_ref().map(|s| s.id.clone());
+            self.index = original.iter().position(|s| Some(&s.id) == playing.as_ref()).unwrap_or(0);
+            self.queue = original;
+        }
+    }
+
+    pub(super) fn shuffle_rest(&mut self) {
+        if self.queue.len() <= self.index + 2 {
+            return;
+        }
+        // a small xorshift seeded from the clock, nothing here needs better randomness than a shuffle button
+        let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x9e37_79b9, |d| d.as_nanos() as u64) | 1;
+        let rest = &mut self.queue[self.index + 1..];
+        for i in (1..rest.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            rest.swap(i, (seed % (i as u64 + 1)) as usize);
+        }
+    }
+
+    pub(crate) fn play_index(&mut self, index: usize) {
+        self.start_index(index, false);
+    }
+
+    // fresh asks youtube for a new link instead of the one it gave last time, for a retry
+    fn start_index(&mut self, index: usize, fresh: bool) {
+        let Some(song) = self.queue.get(index).cloned() else { return };
+        self.index = index;
+        self.reported = None;
+        self.play.stall = None;
+        // a song already handed to the player for the crossfade starts straight from what it has
+        let promoted = !fresh && self.play.queued_id.as_deref() == Some(song.id.as_str()) && self.player.play_queued();
+        if !promoted {
+            self.player.stop();
+            if !fresh && self.play.want_next.as_deref() == Some(song.id.as_str()) {
+                // its stream is already on the way, so it plays as soon as it lands
+                self.play.want_next = None;
+            } else {
+                self.backend.stream(&song, high_quality_stream(&self.settings), fresh);
+            }
+            self.play.want_now = Some(song.id.clone());
+        }
+        self.play.queued_id = None;
+        self.begin_song(song);
+    }
+
+    // everything that follows a new song, whether it was picked or the speaker moved on to it by itself
+    fn begin_song(&mut self, song: SongItem) {
+        self.canvas_image = None;
+        self.canvas_bg = None;
+        self.backend.lyrics(song.clone(), crate::backend::LyricsPick::Usual);
+        if animated_covers_enabled(&self.settings) {
+            self.backend.canvas(song.clone());
+        }
+        self.backend.record_play(song.clone());
+        self.lyrics = LyricsState::Finding;
+        self.lyrics_source = None;
+        if let Some((done, started, heard)) = self.integrations.take_listen() {
+            self.backend.record_listen(done, started, heard);
+        }
+        self.integrations.song_started(&song, self.clock_at);
+        self.current = Some(song);
+        self.push_player_mirror(true);
+    }
+
+    pub fn toggle_play(&mut self) {
+        if self.current.is_none() {
+            return;
+        }
+        // after a song failed nothing is loaded, so play tries it again
+        if !self.player.has_song() && self.play.want_now.is_none() {
+            self.start_index(self.index, true);
+            return;
+        }
+        self.player.set_paused(!self.player.paused());
+        self.push_player_mirror(true);
+    }
+
+    pub fn next(&mut self) {
+        if self.index + 1 < self.queue.len() {
+            self.play_index(self.index + 1);
+        } else if autoplay_enabled(&self.settings) && self.current.is_some() {
+            self.play.resume_on_more = true;
+            self.ask_more();
+        }
+    }
+
+    pub fn previous(&mut self) {
+        if self.player.position() > RESTART_AFTER || self.index == 0 {
+            self.player.seek(0.0);
+        } else {
+            self.play_index(self.index - 1);
+        }
+    }
+
+    pub fn playing(&self) -> bool {
+        self.current.is_some() && !self.player.paused() && (self.player.has_song() || self.play.want_now.is_some())
+    }
+
+    pub(crate) fn accept_stream(&mut self, song_id: String, result: Result<Playable, String>) {
+        let listed = |shell: &Shell| shell.queue.iter().find(|s| s.id == song_id).and_then(|s| s.duration).map(|d| d as f64);
+        if self.play.want_now.as_deref() == Some(song_id.as_str()) {
+            self.play.want_now = None;
+            match result {
+                Ok(song) => {
+                    let loudness = if self.settings.normalize_volume { song.loudness_db } else { None };
+                    let duration = song.duration.or(listed(self)).unwrap_or(0.0);
+                    self.player.load(song.buffer, duration, loudness);
+                }
+                Err(message) => self.playback_failed(message),
+            }
+            return;
+        }
+        if self.play.want_next.as_deref() == Some(song_id.as_str()) {
+            self.play.want_next = None;
+            let still_next = self.queue.get(self.index + 1).is_some_and(|s| s.id == song_id);
+            if let (Ok(song), true, false) = (result, still_next, self.repeat) {
+                let loudness = if self.settings.normalize_volume { song.loudness_db } else { None };
+                let duration = song.duration.or(listed(self)).unwrap_or(0.0);
+                self.player.queue_next(song.buffer, duration, loudness);
+                self.play.queued_id = Some(song_id);
+            }
+        }
+    }
+
+    // the radio only replaces a queue that's still just the one song it was asked for
+    pub(crate) fn accept_next(&mut self, song_id: String, result: Result<NextResult, String>) {
+        self.play.more_pending = false;
+        let Ok(next) = result else { return };
+        if self.queue.len() != 1 || self.queue[0].id != song_id || next.items.len() < 2 {
+            return;
+        }
+        self.play.radio = Some(Radio { seed: song_id.clone(), continuation: next.continuation.clone() });
+        let at = next.items.iter().position(|s| s.id == song_id).or(next.current_index).unwrap_or(0);
+        self.index = at.min(next.items.len() - 1);
+        self.queue = next.items;
+        if self.shuffle {
+            self.unshuffled = Some(self.queue.clone());
+            self.shuffle_rest();
+        }
+    }
+
+    // more songs for autoplay, only ones not already in the queue go on the end
+    pub(crate) fn accept_more(&mut self, seed: String, result: Result<NextResult, String>) {
+        self.play.more_pending = false;
+        let resume = std::mem::take(&mut self.play.resume_on_more);
+        let next = match result {
+            Ok(next) => next,
+            Err(_) => {
+                self.play.misses += 1;
+                if resume {
+                    self.player.set_paused(true);
+                }
+                return;
+            }
+        };
+        let known: HashSet<&str> = self.queue.iter().map(|s| s.id.as_str()).collect();
+        let fresh: Vec<SongItem> = next.items.into_iter().filter(|s| !known.contains(s.id.as_str())).collect();
+        // a radio page that ran dry makes the next ask start a new radio from the queue's last song
+        self.play.radio = next.continuation.map(|c| Radio { seed, continuation: Some(c) });
+        if fresh.is_empty() {
+            self.play.misses += 1;
+            if resume && self.play.misses < AUTOPLAY_MISSES {
+                self.play.resume_on_more = true;
+                self.ask_more();
+            }
+            return;
+        }
+        self.play.misses = 0;
+        if let Some(original) = self.unshuffled.as_mut() {
+            original.extend(fresh.iter().cloned());
+        }
+        self.queue.extend(fresh);
+        if resume && self.index + 1 < self.queue.len() {
+            self.play_index(self.index + 1);
+        }
+    }
+
+    fn ask_more(&mut self) {
+        if self.play.more_pending || self.play.misses >= AUTOPLAY_MISSES {
+            return;
+        }
+        let (seed, continuation) = match &self.play.radio {
+            Some(Radio { seed, continuation: Some(c) }) => (seed.clone(), Some(c.clone())),
+            _ => match self.queue.last() {
+                Some(last) => (last.id.clone(), None),
+                None => return,
+            },
+        };
+        self.play.more_pending = true;
+        self.backend.more(&seed, continuation);
+    }
+
+    // the audio clock moves in callback sized steps, so this one runs on the frame clock and leans gently toward it and the lyrics' sweep never stutters
+    pub(crate) fn tick_clock(&mut self, now: f32) {
+        let heard = self.player.position();
+        let guess = if self.playing() { self.clock + (now - self.clock_at).clamp(0.0, 0.1) as f64 } else { heard };
+        self.clock = if (guess - heard).abs() > 0.15 { heard } else { guess + (heard - guess) * 0.08 };
+        self.clock_at = now;
+    }
+
+    // the player's news since the last frame, a song that finished, moved on by itself or couldn't play, and it runs while the window is hidden too
+    pub(crate) fn tick_playback(&mut self, now: f32) {
+        self.player.keep_output_alive();
+        self.player.set_crossfade(if self.repeat { 0.0 } else { crossfade_secs(&self.settings) });
+        if let Some(message) = self.player.error() {
+            if self.reported.as_deref() != Some(message.as_str()) {
+                self.reported = Some(message.clone());
+                self.playback_failed(message);
+            }
+        }
+        if self.player.take_switched() {
+            // the crossfade (or a gapless join) carried the sound into the queued song
+            let at = self.play.queued_id.take().and_then(|q| self.queue.iter().skip(self.index + 1).position(|s| s.id == q).map(|p| self.index + 1 + p));
+            if let Some(at) = at {
+                self.index = at;
+                self.reported = None;
+                self.play.stall = None;
+                if let Some(song) = self.queue.get(at).cloned() {
+                    self.begin_song(song);
+                }
+            }
+        }
+        if self.player.take_ended() {
+            if self.repeat {
+                self.player.seek(0.0);
+            } else if self.index + 1 < self.queue.len() {
+                self.next();
+            } else if autoplay_enabled(&self.settings) {
+                self.play.resume_on_more = true;
+                self.ask_more();
+            } else {
+                self.player.set_paused(true);
+            }
+        }
+        self.prefetch_next();
+        self.keep_queue_full();
+        self.watch_stall(now);
+        let (position, duration, playing) = (self.player.position(), self.player.duration(), self.playing());
+        self.integrations.tick(&self.backend, &self.settings, self.current.as_ref(), position, duration, playing, now);
+    }
+
+    // the next song's stream is fetched while this one still has a while to go, so it can fade in (or follow with no gap)
+    fn prefetch_next(&mut self) {
+        let next_song = self.queue.get(self.index + 1).cloned();
+        let next = next_song.as_ref().map(|s| s.id.clone());
+        if self.play.queued_id.is_some() && (self.repeat || self.play.queued_id != next) {
+            self.player.unqueue();
+            self.play.queued_id = None;
+        }
+        let Some(next) = next else { return };
+        if self.repeat || self.current.is_none() || self.steering_remote_name().is_some() {
+            return;
+        }
+        if self.play.queued_id.is_some() || self.play.want_next.is_some() || self.play.want_now.is_some() || !self.player.has_song() {
+            return;
+        }
+        let (position, duration) = (self.player.position(), self.player.duration());
+        if duration <= 0.0 || duration - position > PREFETCH_LEAD + self.player.crossfade() as f64 {
+            return;
+        }
+        self.play.want_next = Some(next.clone());
+        if let Some(song) = next_song {
+            self.backend.stream(&song, high_quality_stream(&self.settings), false);
+        }
+    }
+
+    fn keep_queue_full(&mut self) {
+        if !autoplay_enabled(&self.settings) || self.current.is_none() || self.steering_remote_name().is_some() {
+            return;
+        }
+        if self.queue.len() > self.index + AUTOPLAY_AHEAD {
+            return;
+        }
+        self.ask_more();
+    }
+
+    // a song that's meant to be playing but hasn't moved for the skip timeout counts as failed
+    fn watch_stall(&mut self, now: f32) {
+        if !self.playing() || self.player.error().is_some() {
+            self.play.stall = None;
+            return;
+        }
+        let timeout = pref_f32(&self.settings, &["playback", "skipTimeoutSecs"], 12.0).clamp(5.0, 60.0);
+        let at = self.player.position();
+        match self.play.stall {
+            Some((was, since)) if (at - was).abs() < 0.01 => {
+                if now - since > timeout {
+                    self.play.stall = None;
+                    let message = if at < 0.5 { "This song took too long to start." } else { "This song stopped loading partway through." };
+                    self.playback_failed(message.into());
+                }
+            }
+            _ => self.play.stall = Some((at, now)),
+        }
+    }
+
+    // a song that couldn't play, the popup says so and the next song starts unless people asked otherwise
+    pub(crate) fn playback_failed(&mut self, message: String) {
+        let title = self.current.as_ref().map_or("This song".to_string(), |s| s.title.clone());
+        self.player.stop();
+        self.play.want_now = None;
+        let auto_skip = !pref_bool(&self.settings, &["playback", "disableAutoSkip"], false);
+        if auto_skip && self.index + 1 < self.queue.len() {
+            self.alert = Some(Alert::problem(format!("Skipped \u{201c}{title}\u{201d}"), format!("{message} The next song is playing instead."), vec![AlertAction::Retry, AlertAction::Dismiss]));
+            self.alert_song = Some(self.index);
+            self.play_index(self.index + 1);
+        } else {
+            self.alert = Some(Alert::problem(format!("Couldn't play \u{201c}{title}\u{201d}"), message, vec![AlertAction::Skip, AlertAction::Retry]));
+            self.alert_song = Some(self.index);
+        }
+    }
+
+    // what the popup's buttons do for a song that failed
+    pub(crate) fn alert_action(&mut self, action: AlertAction) {
+        let song = self.alert_song.take();
+        self.alert = None;
+        match action {
+            AlertAction::Retry => {
+                if let Some(i) = song.filter(|i| *i < self.queue.len()) {
+                    self.start_index(i, true);
+                }
+            }
+            AlertAction::Skip => self.next(),
+            AlertAction::InstallUpdate => self.install_update(),
+            AlertAction::Dismiss | AlertAction::UpdateLater => {}
+        }
+    }
+}

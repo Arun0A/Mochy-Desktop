@@ -1,0 +1,201 @@
+// the lyrics source picker in the song menu's style, automatic up top, then every source with how well its lyrics are timed for this song
+
+use super::{LyricsState, Shell};
+use crate::backend::LyricsPick;
+use crate::gfx::{Color, Rect, Scene, TextSystem};
+use crate::theme::{bold, font, TEXT, TEXT_SECONDARY, TEXT_TERTIARY};
+use crate::ui::{col, div, icon, id, id_at, row, text, El, Id, Ui};
+use crate::widgets::{bounce, hover};
+use mochy_core::lyrics::models::LyricsProvider;
+
+const PANEL: Color = Color::hex(0x232323);
+const TILE: Color = Color::hex(0x333333);
+const TILE_LIT: Color = Color::hex(0x414141);
+const WIDTH: f32 = 300.0;
+const ROW_H: f32 = 42.0;
+
+// opens beside the button it came from and asks every source what it has for this song, once per song
+pub(super) fn open(shell: &mut Shell, anchor: Id) {
+    let Some(song) = shell.current.clone() else {
+        shell.toast("Play a song to pick where its lyrics come from.".into());
+        return;
+    };
+    shell.lyrics_menu = Some(anchor);
+    if shell.lyrics_found.as_ref().is_none_or(|(id, _)| *id != song.id) {
+        shell.lyrics_found = Some((song.id.clone(), Vec::new()));
+        shell.lyrics_scanning = true;
+        shell.backend.lyrics_scan(song);
+    }
+}
+
+pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
+    for me in ["fp-lyrics-src", "pane-lyrics-src"] {
+        if ui.clicked(id(me)) {
+            if shell.lyrics_menu.is_some() {
+                shell.lyrics_menu = None;
+            } else {
+                open(shell, id(me));
+            }
+        }
+    }
+    if shell.lyrics_menu.is_none() {
+        return;
+    }
+    if ui.clicked(id("lm-scrim")) {
+        shell.lyrics_menu = None;
+        return;
+    }
+    let Some(song) = shell.current.clone() else { return };
+    if ui.clicked(id("lm-auto")) {
+        shell.lyrics_menu = None;
+        shell.lyrics = LyricsState::Finding;
+        shell.lyrics_source = None;
+        shell.backend.lyrics(song, LyricsPick::Auto);
+        return;
+    }
+    if ui.clicked(id("lm-order")) {
+        shell.lyrics_menu = None;
+        shell.open_settings(Some("advanced"), None);
+        return;
+    }
+    let order = shell.settings.ordered_enabled_providers();
+    if let Some(p) = order.iter().enumerate().find(|(i, _)| ui.clicked(id_at("lm-src", *i))).map(|(_, p)| *p) {
+        shell.lyrics_menu = None;
+        shell.lyrics = LyricsState::Finding;
+        shell.lyrics_source = Some(p);
+        shell.backend.lyrics(song, LyricsPick::Provider(p));
+    }
+}
+
+pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32) {
+    let open = ui.flag(id("lyrics-menu"), shell.lyrics_menu.is_some(), if shell.lyrics_menu.is_some() { 0.32 } else { 0.22 });
+    if open < 0.001 {
+        return;
+    }
+    if let Some(a) = shell.lyrics_menu {
+        shell.lyrics_menu_shown = a;
+    }
+    let full = Rect::new(0.0, 0.0, w, h);
+    scene.fill(full, 0.0, Color::BLACK.with_alpha(0.3 * open));
+    ui.render(scene, text_system, div().id(id("lm-scrim")).w_full().h_full(), full);
+
+    let order = shell.settings.ordered_enabled_providers();
+    let found: Vec<(LyricsProvider, i32)> = shell.lyrics_found.as_ref().filter(|(sid, _)| shell.current.as_ref().is_some_and(|c| c.id == *sid)).map(|(_, f)| f.clone()).unwrap_or_default();
+    let scanning = shell.lyrics_scanning;
+    let current_name = match &shell.lyrics {
+        LyricsState::Found(l) => l.provider_name.clone(),
+        LyricsState::Finding => "Looking...".into(),
+        _ => "None found".into(),
+    };
+
+    let list_h = (order.len() as f32 * ROW_H).min((h * 0.5).max(180.0));
+    let ph = 12.0 * 2.0 + 52.0 + 8.0 + 58.0 + 8.0 + list_h + 8.0 + ROW_H;
+    let anchor = ui.rect(shell.lyrics_menu_shown).unwrap_or(Rect::new(w - 64.0, h - 160.0, 36.0, 36.0));
+    let below = anchor.bottom() + 8.0 + ph <= h - 16.0;
+    let y = if below { anchor.bottom() + 8.0 } else { (anchor.y - 10.0 - ph).max(16.0) };
+    let rect = Rect::new((anchor.right() - WIDTH).clamp(16.0, (w - WIDTH - 16.0).max(16.0)), y, WIDTH, ph);
+    let rise = if below { -1.0 } else { 1.0 };
+
+    let header = row()
+        .h(52.0)
+        .px(6.0)
+        .gap(12.0)
+        .align_center()
+        .child(row().size(36.0, 36.0).radius(18.0).center().bg(Color::WHITE).child(icon("lyrics", 16.0, Color::BLACK)))
+        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(text("Lyrics", bold(15.0, TEXT))).child(text(current_name, font(12.5, TEXT_SECONDARY).lines(1))));
+
+    let auto_me = id("lm-auto");
+    let auto_lit = hover(ui, auto_me);
+    let auto_press = bounce(ui, auto_me, 1.0, 0.96);
+    let auto_on = shell.lyrics_source.is_none();
+    let auto = row()
+        .id(auto_me)
+        .h(58.0)
+        .px(14.0)
+        .gap(12.0)
+        .radius(16.0)
+        .align_center()
+        .bg(if auto_on { Color::WHITE.with_alpha(0.92) } else { TILE.lerp(TILE_LIT, auto_lit) })
+        .scale(auto_press)
+        .child(icon("sparkles", 17.0, if auto_on { Color::BLACK } else { TEXT }))
+        .child(text("Automatic", bold(14.0, if auto_on { Color::BLACK } else { TEXT })).grow(1.0))
+        .child_if(auto_on, || icon("check", 15.0, Color::BLACK));
+
+    let picked = shell.lyrics_source;
+    let mut list = col().scroll_y(id("lm-list")).h(list_h).radius(16.0).bg(TILE).clip();
+    for (i, p) in order.iter().enumerate() {
+        let me = id_at("lm-src", i);
+        let lit = hover(ui, me);
+        let sync = found.iter().find(|(fp, _)| fp == p).map(|(_, s)| *s);
+        let (badge, strong) = match sync {
+            Some(3) => ("Word", true),
+            Some(2) => ("Line", true),
+            Some(_) => ("Plain", false),
+            None if scanning => ("...", false),
+            None => ("None", false),
+        };
+        let on = picked == Some(*p);
+        list = list.child(
+            row()
+                .id(me)
+                .h(ROW_H)
+                .px(14.0)
+                .gap(10.0)
+                .align_center()
+                .bg(TILE_LIT.with_alpha(lit))
+                .child(text(p.display_name(), font(13.5, if sync.is_some() || scanning { TEXT } else { TEXT_TERTIARY }).lines(1)).grow(1.0).min_w(0.0))
+                .child(row().px(8.0).py(3.0).radius(999.0).bg(Color::WHITE.with_alpha(if strong { 0.16 } else { 0.06 })).child(text(badge, bold(11.0, if strong { TEXT } else { TEXT_SECONDARY }))))
+                .child(div().size(16.0, 16.0).center().child_if(on, || icon("check", 14.0, TEXT))),
+        );
+    }
+
+    let order_me = id("lm-order");
+    let order_lit = hover(ui, order_me);
+    let footer = row()
+        .id(order_me)
+        .h(ROW_H)
+        .px(14.0)
+        .gap(12.0)
+        .radius(16.0)
+        .align_center()
+        .bg(TILE.lerp(TILE_LIT, order_lit))
+        .child(icon("list", 15.0, Color::WHITE.with_alpha(0.85)))
+        .child(text("Source order", font(13.5, TEXT)).grow(1.0))
+        .child(icon("chevron", 13.0, TEXT_SECONDARY));
+
+    let panel = col()
+        .id(id("lm-panel"))
+        .w_full()
+        .h_full()
+        .p(12.0)
+        .gap(8.0)
+        .radius(24.0)
+        .bg(PANEL)
+        .stroke(0.75, Color::WHITE.with_alpha(0.06))
+        .shadow(16.0, 40.0, Color::BLACK.with_alpha(0.45))
+        .opacity(open)
+        .scale(0.94 + 0.06 * open)
+        .offset(WIDTH * 0.03 * (1.0 - open), rise * ph * 0.04 * (1.0 - open))
+        .child(header)
+        .child(auto)
+        .child(list)
+        .child(footer);
+    ui.render(scene, text_system, panel, rect);
+}
+
+// the small source chip shown over the lyrics, with the source's name
+pub(super) fn chip<'a>(ui: &mut Ui, me: Id, label: String) -> El<'a> {
+    let lit = hover(ui, me);
+    let press = bounce(ui, me, 1.03, 0.95);
+    row()
+        .id(me)
+        .gap(6.0)
+        .px(10.0)
+        .py(5.0)
+        .radius(999.0)
+        .align_center()
+        .bg(Color::WHITE.with_alpha(0.08 + 0.08 * lit))
+        .scale(press)
+        .child(text(label, bold(12.0, Color::WHITE.with_alpha(0.8 + 0.2 * lit)).lines(1)).max_w(140.0))
+        .child(icon("chevron", 10.0, Color::WHITE.with_alpha(0.6)))
+}
