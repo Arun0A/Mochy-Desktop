@@ -1,7 +1,6 @@
-// a phone's library as it sends it (its whole room database, gzipped) read into this app's own terms,
-// and this app's changes written as the rows that database takes
+// reads a phone's library (its whole room database, gzipped) into this app's terms, and writes this app's changes back as rows that database takes
 
-use crate::library::{JournalEntry, RemoteLibrary};
+use crate::library::{JournalEntry, LocalPlaylist, RemoteLibrary};
 use crate::youtube::models::{AlbumRef, ArtistRef, SongItem};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -19,12 +18,12 @@ fn web_url(url: Option<String>) -> String {
     url.filter(|u| u.starts_with("http://") || u.starts_with("https://")).unwrap_or_default()
 }
 
-// only youtube's own ids open a page here; a phone's made-up artist and album ids don't
+// only youtube's own ids open a page here, a phone's made-up artist and album ids don't
 fn channel_id(id: String) -> Option<String> {
     (id.starts_with("UC") || id.starts_with("MPLA")).then_some(id)
 }
 
-// reads what the desktop shows from a phone's library: every song (for its files), likes, playlists and recent plays
+// reads what the desktop shows from a phone's library, every song (for its files), likes, playlists and recent plays
 pub fn read(path: &Path, device_id: &str, events_since: i64) -> rusqlite::Result<RemoteLibrary> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     let mut remote = RemoteLibrary::default();
@@ -157,8 +156,8 @@ fn artist_row_id(artist: &ArtistRef) -> String {
     format!("LA{:014x}", hash & 0x00ff_ffff_ffff_ffff)
 }
 
-// the journal as the phone's /changes takes it: rows for songs it may not know, then plays, likes and unlikes
-pub fn changes_body(entries: &[JournalEntry], songs: &[(SongItem, Option<i64>)], extra_likes: &[(SongItem, i64)]) -> Value {
+// the journal as the phone's changes endpoint takes it, rows for unknown songs, then plays, likes, unlikes, and every playlist made here sent whole so deletions carry over
+pub fn changes_body(entries: &[JournalEntry], songs: &[(SongItem, Option<i64>)], extra_likes: &[(SongItem, i64)], playlists: &[(LocalPlaylist, Vec<SongItem>)]) -> Value {
     let now = chrono::Utc::now().timestamp_millis();
     let mut song_rows = Vec::new();
     let mut artist_rows = Vec::new();
@@ -195,6 +194,18 @@ pub fn changes_body(entries: &[JournalEntry], songs: &[(SongItem, Option<i64>)],
     for (song, at) in extra_likes {
         add_song(song, Some(*at));
     }
+    let mut listed = HashSet::new();
+    for (_, list) in playlists {
+        for song in list {
+            if listed.insert(song.id.clone()) {
+                add_song(song, None);
+            }
+        }
+    }
+    let lists: Vec<Value> = playlists
+        .iter()
+        .map(|(p, list)| json!({ "id": p.id, "name": p.name, "createdAt": p.created_at, "songIds": list.iter().map(|s| s.id.clone()).collect::<Vec<_>>() }))
+        .collect();
 
     // the last word on each song decides whether it's liked or not
     let mut verdict: HashMap<&str, bool> = HashMap::new();
@@ -224,6 +235,7 @@ pub fn changes_body(entries: &[JournalEntry], songs: &[(SongItem, Option<i64>)],
         "unliked": unliked,
         "added": [],
         "removed": [],
+        "playlists": lists,
     })
 }
 
@@ -253,7 +265,7 @@ mod tests {
             JournalEntry { seq: 3, kind: "unlike".into(), song_id: "b".into(), at: 3, play_time: 0 },
             JournalEntry { seq: 4, kind: "play".into(), song_id: "a".into(), at: 4, play_time: 200_000 },
         ];
-        let body = changes_body(&entries, &[(song("a"), Some(1)), (song("b"), None)], &[]);
+        let body = changes_body(&entries, &[(song("a"), Some(1)), (song("b"), None)], &[], &[]);
         assert_eq!(body["liked"], json!(["a"]));
         assert_eq!(body["unliked"], json!(["b"]));
         assert_eq!(body["plays"][0]["playTime"], json!(200_000));

@@ -1,4 +1,4 @@
-// the wi-fi side of the link: this computer put up under a service type, and every mochy device found under one
+// the wi-fi side of the link, this computer put up under a service type and every mochy device found under one
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
@@ -13,7 +13,7 @@ pub const ATTR_ID: &str = "id";
 pub const ATTR_NAME: &str = "n";
 pub const ATTR_KIND: &str = "k";
 
-// a device found on the wi-fi, with where to reach it; kind is a tv when the device didn't say, like android reads it
+// a device found on the wi-fi with where to reach it, and kind is a tv when the device didn't say, like android reads it
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Peer {

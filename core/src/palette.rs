@@ -1,5 +1,4 @@
-// a cover's colours for the player's backdrop and the hero's tint, worked out here instead of on a canvas in the page:
-// decoded once, squeezed to 24x24, four weighted pools (one per quadrant), and kept for the next time it shows
+// a cover's colours for the player's backdrop and the hero's tint, decoded once, squeezed to 24x24, pooled by quadrant and kept for next time
 
 use image::imageops::FilterType;
 use serde::Serialize;

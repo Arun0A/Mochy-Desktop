@@ -30,7 +30,7 @@ pub struct SongItem {
     pub explicit: bool,
     #[serde(default)]
     pub music_video_type: Option<String>,
-    // where the audio lives when it isn't youtube: "local" for a file on this computer, "link:<device id>" for one on a paired device
+    // where the audio lives when it isn't youtube, local for a file on this computer or link plus a device id for one on a paired device
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
@@ -187,7 +187,7 @@ impl FeedSection {
     }
 }
 
-// one tile on search's moods & genres page: a name, its colour stripe and the page it opens
+// one tile on search's moods and genres page, a name, its colour stripe and the page it opens
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoodItem {

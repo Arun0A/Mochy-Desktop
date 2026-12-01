@@ -760,7 +760,7 @@ impl InnerTube {
         Ok(items)
     }
 
-    // the moods & genres page search opens on: each grid's title and its tiles
+    // the moods and genres page search opens on, each grid's title and its tiles
     pub async fn moods_and_genres(&self) -> Result<Vec<MoodSection>, String> {
         self.ensure_visitor_data().await;
         let response = self
@@ -1162,7 +1162,7 @@ impl InnerTube {
             })
             .collect();
 
-        // Prefer audio/mp4 (AAC) first for universal WebView compatibility across macOS/Win/Linux
+        // aac in mp4 first, since the player's decoder can't play webm
         audio.sort_by_key(|f| {
             let is_mp4 = f
                 .get("mimeType")

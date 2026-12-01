@@ -8,8 +8,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-// what the page plays and shows goes through here: youtube's streams and covers, this computer's own song files,
-// and a paired device's files, so the page never needs a key or an address on the wi-fi
+// youtube's streams and covers, this computer's song files and a paired device's files all go through here, so callers never need a key or a wi-fi address
 #[derive(Clone)]
 pub struct ProxyContext {
     pub innertube: Arc<InnerTube>,
@@ -179,7 +178,7 @@ async fn handle_connection(
     Ok(())
 }
 
-// an upstream answer handed on: its status, the headers a player needs for seeking, then the body as it arrives
+// an upstream answer handed on, its status, the headers a player needs for seeking, then the body as it arrives
 async fn pass_through(
     socket: &mut TcpStream,
     upstream: reqwest::Response,
@@ -253,9 +252,7 @@ fn apply_prefix_patch(buf: &mut [u8], offset: u64, patch: &[u8]) {
     buf[..overlap].copy_from_slice(&patch[start..start + overlap]);
 }
 
-// YouTube's DASH fragmented MP4s (mvex + empty sample tables in moov) write the full song duration into
-// mvhd/tkhd/mdhd. CoreMedia/AVFoundation adds those header durations to the moof fragment durations,
-// reporting 2x length with trailing silence. Zeroing them in-place matches ISO/IEC 14496-12 without shifting any byte offsets.
+// youtube's dash mp4s write the full song length into their headers and apple's player adds the fragments on top, doubling the length with silence, so zero them in place
 pub fn patch_fmp4_init(buf: &mut [u8]) -> Option<usize> {
     let (moov_payload, moov_end) = find_box(buf, 0, buf.len(), *b"moov")?;
     if !has_child_box(buf, moov_payload, moov_end, *b"mvex") {
@@ -450,7 +447,7 @@ mod tests {
         let moov_end = patch_fmp4_init(&mut data).expect("should patch fMP4");
         assert_eq!(data.len(), orig_len);
         assert!(moov_end < orig_len);
-        // Running a second time is a no-op since all durations are now 0.
+        // running it a second time does nothing since every length is already 0
         assert_eq!(patch_fmp4_init(&mut data), None);
     }
 

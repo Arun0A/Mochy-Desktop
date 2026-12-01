@@ -1,5 +1,4 @@
-// how paired devices prove a call is theirs, the same way the android app's LinkAuth does: an hmac over the call with
-// the time and a nonce, so a call someone copied off the wi-fi is no good to them, and pairing that never sends the key
+// how paired devices prove a call is theirs like the android app's LinkAuth, an hmac with the time and a nonce so a copied call is no good, and pairing never sends the key
 
 use super::http::{equal_secret, percent_decode_path, Request};
 use base64::Engine;
@@ -9,10 +8,10 @@ use ring::{digest, hmac};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 pub const HEADER: &str = "x-mochy-auth";
-// the header protocol 1 carried the key itself in; only looked for, so an old device hears "update" instead of "unpaired"
+// the header protocol 1 carried the key itself in, only looked for so an old device is told to update instead of being unpaired
 pub const OLD_KEY_HEADER: &str = "x-mochy-key";
 const SCHEME: &str = "v2";
-// a phone's clock and this computer's can drift a little; past this the call is turned away
+// a phone's clock and this computer's can drift a little, and past this the call is turned away
 const WINDOW_MS: i64 = 10 * 60_000;
 // a song or cover link a player opens stays good this long, longer than any song takes
 pub const LINK_GOOD_FOR_MS: i64 = 12 * 60 * 60_000;
@@ -61,14 +60,14 @@ pub fn header(me: &str, key: &str, method: &str, url: &str, body: &[u8]) -> Stri
     format!("{} {} {} {} {}", SCHEME, me, time, nonce, mac)
 }
 
-// the query for a link a player opens with no header of ours; only the path is signed, so a range or a head request is fine
+// the query for a link a player opens with no header of ours, only the path is signed so a range or a head request is fine
 pub fn signed_query(id: &str, key: &str, path: &str, expires_at: i64) -> String {
     let mac = sign(key, &canonical("GET", path, &HashMap::new(), expires_at, "", &[]));
     let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
     format!("d={}&e={}&s={}", id, expires_at, mac)
 }
 
-// one per server: remembers the nonces it has seen, so a call someone copied can't run twice
+// one per server, remembering the nonces it has seen so a copied call can't run twice
 #[derive(Default)]
 pub struct Verifier {
     seen: HashSet<String>,
@@ -122,7 +121,7 @@ fn verify_link(request: &Request, key_of: impl Fn(&str) -> Option<String>) -> Op
     equal_secret(&expected, request.query.get("s")?).then(|| id.clone())
 }
 
-// pairing: each side makes a key pair and sends only its public half, written the way java writes one
+// pairing, each side makes a key pair and sends only its public half, written the way java writes one
 pub fn new_key_pair() -> Option<(EphemeralPrivateKey, String)> {
     let private = EphemeralPrivateKey::generate(&ECDH_P256, &SystemRandom::new()).ok()?;
     let point = private.compute_public_key().ok()?;
@@ -131,7 +130,7 @@ pub fn new_key_pair() -> Option<(EphemeralPrivateKey, String)> {
     Some((private, base64::engine::general_purpose::STANDARD.encode(spki)))
 }
 
-// both sides end up with the same key from the two halves and the code on the screen; someone who only listened in has neither private half
+// both sides end up with the same key from the two halves and the code on the screen, and someone who only listened in has neither private half
 pub fn shared_key(private: EphemeralPrivateKey, other_public: &str, code: &str, ids: &[&str]) -> Option<String> {
     let der = base64::engine::general_purpose::STANDARD.decode(other_public.trim()).ok()?;
     // the point is the last 65 bytes of java's der, or the whole thing when it came bare

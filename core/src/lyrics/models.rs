@@ -19,6 +19,15 @@ pub struct BackingVocal {
     pub words: Vec<LyricWord>,
 }
 
+// a reading drawn under the word it belongs to like furigana, the bytes of the line it covers and what it says
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ruby {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricLine {
@@ -32,6 +41,9 @@ pub struct LyricLine {
     pub sub_line: Option<String>,
     pub is_opposite_voice: bool,
     pub is_group_voice: bool,
+    // japanese and chinese readings word by word, and when there are any the reading isn't shown as a line underneath too
+    #[serde(default)]
+    pub ruby: Vec<Ruby>,
 }
 
 impl LyricLine {
@@ -58,6 +70,7 @@ impl LyricLine {
             sub_line,
             is_opposite_voice,
             is_group_voice,
+            ruby: Vec::new(),
         }
     }
 }
@@ -91,8 +104,9 @@ impl LyricsSync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LyricsProvider {
     BetterLyrics,
+    Unison,
     YouLyPlus,
-    Paxsenix,
+    LrcRed,
     SimpMusic,
     LrcLib,
     Deezer,
@@ -102,13 +116,17 @@ pub enum LyricsProvider {
     QQMusic,
     Kugou,
     YouTubeCaptions,
+    // lyrics from a module someone added, never in the built in order since modules are asked first
+    Module,
 }
 
 impl LyricsProvider {
-    pub const DEFAULT_ORDER: [LyricsProvider; 12] = [
+    // the phone's order (LyricsProviderRegistry.kt), word by word sources first, the chinese services near the end, speech recognition last
+    pub const DEFAULT_ORDER: [LyricsProvider; 13] = [
         LyricsProvider::BetterLyrics,
+        LyricsProvider::Unison,
         LyricsProvider::YouLyPlus,
-        LyricsProvider::Paxsenix,
+        LyricsProvider::LrcRed,
         LyricsProvider::SimpMusic,
         LyricsProvider::LrcLib,
         LyricsProvider::Deezer,
@@ -123,8 +141,9 @@ impl LyricsProvider {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::BetterLyrics => "BetterLyrics",
+            Self::Unison => "Unison",
             Self::YouLyPlus => "YouLyPlus",
-            Self::Paxsenix => "Paxsenix",
+            Self::LrcRed => "LrcRed",
             Self::SimpMusic => "SimpMusic",
             Self::LrcLib => "LrcLib",
             Self::Deezer => "Deezer",
@@ -134,14 +153,16 @@ impl LyricsProvider {
             Self::QQMusic => "QQMusic",
             Self::Kugou => "Kugou",
             Self::YouTubeCaptions => "YouTubeCaptions",
+            Self::Module => "Module",
         }
     }
 
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim() {
             "BetterLyrics" => Some(Self::BetterLyrics),
+            "Unison" => Some(Self::Unison),
             "YouLyPlus" => Some(Self::YouLyPlus),
-            "Paxsenix" => Some(Self::Paxsenix),
+            "LrcRed" => Some(Self::LrcRed),
             "SimpMusic" => Some(Self::SimpMusic),
             "LrcLib" => Some(Self::LrcLib),
             "Deezer" => Some(Self::Deezer),
@@ -151,6 +172,7 @@ impl LyricsProvider {
             "QQMusic" => Some(Self::QQMusic),
             "Kugou" => Some(Self::Kugou),
             "YouTubeCaptions" => Some(Self::YouTubeCaptions),
+            "Module" => Some(Self::Module),
             _ => None,
         }
     }
@@ -158,8 +180,9 @@ impl LyricsProvider {
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::BetterLyrics => "Apple Music",
+            Self::Unison => "Unison",
             Self::YouLyPlus => "YouLyPlus",
-            Self::Paxsenix => "PaxSenix",
+            Self::LrcRed => "lrc.red",
             Self::SimpMusic => "SimpMusic",
             Self::LrcLib => "LrcLib",
             Self::Deezer => "Deezer",
@@ -169,14 +192,16 @@ impl LyricsProvider {
             Self::QQMusic => "QQ Music",
             Self::Kugou => "KuGou",
             Self::YouTubeCaptions => "YouTube Auto Captions",
+            Self::Module => "Module",
         }
     }
 
     pub fn detail(&self) -> &'static str {
         match self {
             Self::BetterLyrics => "Word by word, with duets and backing vocals",
+            Self::Unison => "Community lyrics from Better Lyrics, matched to the video",
             Self::YouLyPlus => "Word by word from LyricsPlus",
-            Self::Paxsenix => "Apple Music lyrics through PaxSenix",
+            Self::LrcRed => "Apple-style word timing from lrc.red",
             Self::SimpMusic => "Matched to the exact YouTube video",
             Self::LrcLib => "Free, community synced lyrics",
             Self::Deezer => "Deezer's own synced lyrics",
@@ -186,6 +211,7 @@ impl LyricsProvider {
             Self::QQMusic => "Best for Chinese songs",
             Self::Kugou => "Best for Chinese songs",
             Self::YouTubeCaptions => "Speech recognition, only when nothing else has lyrics",
+            Self::Module => "A module you added",
         }
     }
 

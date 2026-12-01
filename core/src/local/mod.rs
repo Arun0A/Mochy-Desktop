@@ -1,4 +1,4 @@
-// the songs in this computer's shared folders: read once for their tags, kept in an index, played here and streamed to paired devices
+// the songs in this computer's shared folders, read once for their tags, kept in an index, played here and streamed to paired devices
 
 use crate::youtube::models::{AlbumRef, ArtistRef, SongItem};
 use lofty::prelude::*;
@@ -200,7 +200,7 @@ fn read_track(path: &Path, bytes: u64, modified: u64) -> LocalTrack {
             track.has_art = !tag.pictures().is_empty();
         }
     }
-    // a file named "Artist - Title" with no tags still reads well
+    // a file named artist dash title with no tags still reads well
     if track.artist.is_empty() {
         if let Some((a, t)) = stem.split_once(" - ") {
             track.artist = a.trim().to_string();

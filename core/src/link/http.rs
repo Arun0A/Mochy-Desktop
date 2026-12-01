@@ -15,7 +15,7 @@ const MAX_HEAD: usize = 32 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
-// one request as the link server reads it: the path without its query, the query split up, headers in lowercase
+// one request as the link server reads it, the path without its query, the query split up, headers in lowercase
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: String,
@@ -116,7 +116,7 @@ impl Response {
     }
 }
 
-// "bytes=100-", "bytes=100-199" or "bytes=-500", the only kinds a media player sends
+// an open, closed or suffix byte range, the only kinds a media player sends
 pub fn parse_range(header: Option<&str>, total: u64) -> Option<(u64, u64)> {
     let trimmed = header?.trim();
     let spec = trimmed.strip_prefix("bytes=")?;
@@ -179,7 +179,7 @@ pub struct Server {
 }
 
 impl Server {
-    // binds the preferred port when it's free, otherwise any port; the other side finds it through mdns anyway
+    // binds the preferred port when it's free, otherwise any port, since the other side finds it through mdns anyway
     pub async fn start(preferred: u16, handler: Handler) -> std::io::Result<Self> {
         let listener = match TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], preferred))).await {
             Ok(l) => l,

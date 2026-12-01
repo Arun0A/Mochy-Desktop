@@ -1,5 +1,4 @@
-// mochy link on the desktop: the same wi-fi protocol the android app speaks, so a phone and this computer can pair,
-// steer each other, keep their libraries in step and stream each other's song files (flac included)
+// mochy link speaks the android app's wi-fi protocol, so a phone and this computer can pair, steer each other, sync libraries and stream each other's song files
 
 pub mod auth;
 pub mod http;
@@ -18,7 +17,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex, RwLock};
 
 pub const LINK_PORT: u16 = 47801;
@@ -45,7 +43,7 @@ fn yes() -> bool {
     true
 }
 
-// a device this computer is paired with; the key is what both sides show on every call
+// a device this computer is paired with, and the key is what both sides show on every call
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairedDevice {
@@ -99,7 +97,7 @@ pub struct DeviceView {
     pub mirror_library: bool,
     pub file_count: usize,
     pub sync: Option<SyncStatus>,
-    // what the device said about itself on its last hello: whether it lets this computer pull or stream
+    // what the device said about itself on its last hello, whether it lets this computer pull or stream
     pub they_mirror: Option<bool>,
     pub they_stream: Option<bool>,
 }
@@ -160,7 +158,7 @@ pub struct SyncStatus {
     pub message: Option<String>,
 }
 
-// what the window's player is doing, as it last said; the position runs on from read_at while it plays
+// what the window's player is doing as it last said, and the position runs on from read_at while it plays
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerMirror {
@@ -224,6 +222,9 @@ struct Pairing {
     _server: http::Server,
 }
 
+// whoever hears the link's events, the link only knows their names and payloads
+type EventSink = Box<dyn Fn(&str, Value) + Send + Sync>;
+
 pub struct LinkHub {
     me: String,
     library: Arc<Library>,
@@ -247,9 +248,12 @@ pub struct LinkHub {
     synced_lib: RwLock<HashMap<String, String>>,
     client: reqwest::Client,
     slow: reqwest::Client,
-    // for a song file: no limit on the whole transfer, a long flac plays for as long as it plays
+    // for a song file there's no limit on the whole transfer, a long flac plays for as long as it plays
     stream: reqwest::Client,
-    app: OnceLock<AppHandle>,
+    // where events go, the native app's ui, set once when the link starts
+    events: OnceLock<EventSink>,
+    // the app's own version, which the phone shows next to this computer's name
+    app_version: OnceLock<&'static str>,
     name_cache: std::sync::RwLock<String>,
 }
 
@@ -307,7 +311,7 @@ fn host_label(id: &str) -> String {
     format!("mochy-{}", id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>())
 }
 
-// where a device loads this computer's covers from: each link signed for it, since an image loader sends no headers of ours
+// where a device loads this computer's covers from, each link signed for it since an image loader sends no headers of ours
 pub struct ArtLinks {
     base: String,
     device: String,
@@ -322,7 +326,7 @@ impl ArtLinks {
     }
 }
 
-// a song as the phone hands it over: enough to show it and to find it on youtube
+// a song as the phone hands it over, enough to show it and to find it on youtube
 pub fn song_to_wire(song: &SongItem, art: Option<&ArtLinks>) -> Value {
     let thumbnail = if let Some(id) = song.thumbnail.strip_prefix("local-art:") {
         art.map(|a| Value::String(a.link(id))).unwrap_or(Value::Null)
@@ -425,7 +429,8 @@ impl LinkHub {
             client,
             slow,
             stream,
-            app: OnceLock::new(),
+            events: OnceLock::new(),
+            app_version: OnceLock::new(),
             name_cache: std::sync::RwLock::new(computer_name()),
         })
     }
@@ -443,8 +448,8 @@ impl LinkHub {
     }
 
     fn emit(&self, event: &str, payload: Value) {
-        if let Some(app) = self.app.get() {
-            let _ = app.emit(event, payload);
+        if let Some(events) = self.events.get() {
+            events(event, payload);
         }
     }
 
@@ -452,9 +457,10 @@ impl LinkHub {
         self.emit("link://changed", Value::Null);
     }
 
-    // brings the link up: the server, the wi-fi watch, the hello loop and the remote's poll
-    pub async fn start(self: &Arc<Self>, app: AppHandle) {
-        let _ = self.app.set(app);
+    // brings the link up, the server, the wi-fi watch, the hello loop and the remote's poll, and its events go to emit
+    pub async fn start(self: &Arc<Self>, app_version: &'static str, emit: impl Fn(&str, Value) + Send + Sync + 'static) {
+        let _ = self.app_version.set(app_version);
+        let _ = self.events.set(Box::new(emit));
         let hub = self.clone();
         self.mdns.watch(PAIR_SERVICE, move || hub.changed());
         let hub = self.clone();
@@ -539,7 +545,7 @@ impl LinkHub {
         }
     }
 
-    // ---------------------------------------------------------------- state for the window
+    // state for the window
 
     pub async fn state(&self) -> LinkStateView {
         let now = now_ms();
@@ -616,7 +622,7 @@ impl LinkHub {
             .collect()
     }
 
-    // ---------------------------------------------------------------- the player mirror
+    // the player mirror
 
     pub async fn update_player(&self, mirror: PlayerMirror) {
         self.window_shown();
@@ -650,7 +656,7 @@ impl LinkHub {
         out
     }
 
-    // ---------------------------------------------------------------- the server
+    // the server
 
     // the paired device that signed this call, none when the signature doesn't check out against any key
     async fn device_for(&self, req: &Request) -> Option<PairedDevice> {
@@ -660,7 +666,7 @@ impl LinkHub {
         store.devices.iter().find(|d| d.id == id).cloned()
     }
 
-    // a call to a paired device, signed with the key both sides worked out at pairing; a post when there's a body
+    // a call to a paired device signed with the key both sides worked out at pairing, a post when there's a body
     fn signed(&self, client: &reqwest::Client, url: String, key: &str, body: Option<&Value>) -> reqwest::RequestBuilder {
         let bytes = body.map(|b| serde_json::to_vec(b).unwrap_or_default());
         let method = if bytes.is_some() { "POST" } else { "GET" };
@@ -673,7 +679,7 @@ impl LinkHub {
     }
 
     async fn route(self: Arc<Self>, req: Request) -> Response {
-        // a device still on the old protocol sends its key in a header; told to update rather than unpaired, which made it forget this computer
+        // a device still on the old protocol sends its key in a header, and it's told to update since unpairing made it forget this computer
         if req.header(auth::OLD_KEY_HEADER).is_some() {
             return Response::status(426, "update mochy on that device");
         }
@@ -726,7 +732,7 @@ impl LinkHub {
         }
     }
 
-    // a phone says where its own link server is; this computer answers with what it is and what it allows
+    // a phone says where its own link server is, and this computer answers with what it is and what it allows
     async fn on_hello(&self, req: &Request, device: &PairedDevice) -> Response {
         let port = req.query.get("port").or_else(|| req.query.get("tvPort")).and_then(|p| p.parse::<u16>().ok()).filter(|p| *p > 0);
         if let Some(port) = port {
@@ -740,7 +746,7 @@ impl LinkHub {
             "user": settings.profile_name,
             "protocol": PROTOCOL,
             "dbVersion": 0,
-            "appVersion": env!("CARGO_PKG_VERSION"),
+            "appVersion": self.app_version.get().copied().unwrap_or_default(),
             "rev": self.revision.load(Ordering::Relaxed),
             "mirror": device.mirror_library,
             "stream": device.stream_local && settings.share_local_files,
@@ -748,7 +754,7 @@ impl LinkHub {
         }))
     }
 
-    // what a paired device may ask of the player here: what's on, play this, line that up, skip, and the settings it may change
+    // what a paired device may ask of the player here, what's on, play this, line that up, skip, and the settings it may change
     async fn controlled(self: Arc<Self>, req: &Request, device: &PairedDevice) -> Response {
         if device.kind == "tv" {
             return Response::status(404, "");
@@ -948,7 +954,7 @@ impl LinkHub {
         self.emit("library://changed", Value::Null);
     }
 
-    // ---------------------------------------------------------------- devices
+    // devices
 
     async fn seen(&self, id: &str) {
         let now = now_ms();
@@ -1051,7 +1057,7 @@ impl LinkHub {
         true
     }
 
-    // a phone hears about it straight away; this side forgets the device either way
+    // a phone hears about it straight away, and this side forgets the device either way
     pub async fn unlink(&self, id: &str) {
         if let Some(live) = self.live_device(id).await {
             let _ = self.signed(&self.client, format!("{}/unlink", live.base()), &live.key, Some(&json!({}))).send().await;
@@ -1076,7 +1082,7 @@ impl LinkHub {
         self.emit("library://changed", Value::Null);
     }
 
-    // ---------------------------------------------------------------- pairing
+    // pairing
 
     // while the pairing sheet is open, this computer waits on the wi-fi for someone who types the code it shows
     pub async fn open_pairing(self: &Arc<Self>) -> Result<PairingView, String> {
@@ -1133,7 +1139,7 @@ impl LinkHub {
             let mut slot = self.pairing.lock().await;
             let Some(pairing) = slot.as_mut() else { return Response::status(409, "not pairing") };
             if !http::equal_secret(&given, &pairing.code) {
-                // guessing is cut short: a few wrong codes and the screen shows a new one
+                // guessing is cut short, a few wrong codes and the screen shows a new one
                 pairing.wrong += 1;
                 if pairing.wrong >= MAX_WRONG_TRIES {
                     pairing.code = new_code();
@@ -1148,7 +1154,7 @@ impl LinkHub {
         let Some(id) = body.get("phoneId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string) else {
             return Response::status(400, "");
         };
-        // a device on the old protocol sends the key itself instead of a public half; it has to update first
+        // a device on the old protocol sends the key itself instead of a public half, so it has to update first
         let Some(other_public) = body.get("pub").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
             return Response::status(426, "update mochy on the other device");
         };
@@ -1158,7 +1164,7 @@ impl LinkHub {
                 return Response::status(409, "full");
             }
         }
-        // the key is worked out from its public half, ours and the code; ours goes back in the reply
+        // the key is worked out from its public half, ours and the code, and ours goes back in the reply
         let Some((private, public)) = auth::new_key_pair() else { return Response::status(500, "") };
         let Some(key) = auth::shared_key(private, other_public, &code, &[&id, &self.me]) else {
             return Response::status(400, "");
@@ -1249,7 +1255,7 @@ impl LinkHub {
                 return Err("This computer already has 10 devices".into());
             }
         }
-        // only this computer's public half goes over; the key both sides use is worked out from the two halves and the code
+        // only this computer's public half goes over, and the key both sides use is worked out from the two halves and the code
         let (private, public) = auth::new_key_pair().ok_or("Couldn't get ready to pair. Try again.")?;
         let name = self.name().await;
         let user = self.library.get_settings().await.profile_name;
@@ -1284,7 +1290,7 @@ impl LinkHub {
         let id = reply.get("tvId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(&peer.id).to_string();
         let kind = reply.get("kind").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(&peer.kind).to_string();
         let port = reply.get("port").and_then(|v| v.as_u64()).map(|p| p as u16).filter(|p| *p > 0).unwrap_or(LINK_PORT);
-        // a device on the old protocol sends no public half back; it has to update before it can pair
+        // a device on the old protocol sends no public half back, so it has to update before it can pair
         let other_public = reply
             .get("pub")
             .and_then(|v| v.as_str())
@@ -1319,7 +1325,7 @@ impl LinkHub {
         self.state().await.devices.into_iter().find(|d| d.id == id).ok_or_else(|| "Paired, but lost track of it".to_string())
     }
 
-    // a device on a wi-fi that hides devices from each other: asked directly at the address its pairing screen shows
+    // a device on a wi-fi that hides devices from each other is asked directly at the address its pairing screen shows
     async fn peer_at(&self, address: &str) -> Result<Peer, String> {
         let address = address.trim().trim_start_matches("http://").trim_end_matches('/');
         let (host, port) = match address.rsplit_once(':') {
@@ -1344,7 +1350,7 @@ impl LinkHub {
         })
     }
 
-    // ---------------------------------------------------------------- heartbeat
+    // heartbeat
 
     async fn heartbeat(self: &Arc<Self>) {
         let ids: Vec<(String, String)> = self.store.read().await.devices.iter().map(|d| (d.id.clone(), d.kind.clone())).collect();
@@ -1362,7 +1368,7 @@ impl LinkHub {
         }
     }
 
-    // true when the device answered; it moved to another address, or never said where it was, and it's found by its id
+    // true when the device answered, and if it moved to another address or never said where it was it's found by its id
     async fn hello(&self, id: &str) -> Option<Value> {
         let device = self.store.read().await.devices.iter().find(|d| d.id == id).cloned()?;
         let my_port = self.port().await;
@@ -1401,7 +1407,7 @@ impl LinkHub {
         None
     }
 
-    // a like or a playlist edit comes over within a heartbeat; plays alone wait for the longer gap
+    // a like or a playlist edit comes over within a heartbeat, while plays alone wait for the longer gap
     async fn maybe_sync(&self, id: &str, hello: &Value) {
         let Some(device) = self.store.read().await.devices.iter().find(|d| d.id == id).cloned() else { return };
         if !device.mirror_library || hello.get("mirror").and_then(|v| v.as_bool()) == Some(false) {
@@ -1420,7 +1426,7 @@ impl LinkHub {
         }
     }
 
-    // ---------------------------------------------------------------- sync
+    // sync
 
     async fn set_status(&self, id: &str, phase: &str, message: Option<String>) {
         self.sync_status.write().await.insert(id.to_string(), SyncStatus { phase: phase.into(), at: now_ms(), message });
@@ -1468,8 +1474,9 @@ impl LinkHub {
             let (entries, songs, head) = self.library.journal_since(device.pushed_seq).await;
             let first = device.last_sync_at == 0;
             let extra = if first { self.library.all_liked().await } else { Vec::new() };
-            if !entries.is_empty() || !extra.is_empty() {
-                let body = snapshot::changes_body(&entries, &songs, &extra);
+            let playlists = self.library.own_playlists().await;
+            if !entries.is_empty() || !extra.is_empty() || !playlists.is_empty() {
+                let body = snapshot::changes_body(&entries, &songs, &extra, &playlists);
                 let sent = self.signed(&self.client, format!("{}/changes", base), &live.key, Some(&body)).send().await;
                 match sent {
                     Ok(r) if r.status().is_success() => {
@@ -1481,7 +1488,9 @@ impl LinkHub {
             }
             self.with_device(id, |d| d.pushed_seq = head).await;
 
-            let events_since = device.events_mark.max(now_ms() - 120 * 86_400_000);
+            // a first sync brings a year of plays over for the stats, later ones only what's new
+            let window = if first { 365 } else { 120 };
+            let events_since = device.events_mark.max(now_ms() - window * 86_400_000);
             let remote = if device.kind == KIND {
                 let r = self.signed(&self.slow, format!("{}/library.json", base), &live.key, None).send().await.map_err(|e| e.to_string())?;
                 if r.status().as_u16() == 403 {
@@ -1512,7 +1521,10 @@ impl LinkHub {
                     Some(read)
                 }
             };
-            if let Some(remote) = remote {
+            if let Some(mut remote) = remote {
+                // the phone's copies of this computer's own playlists aren't brought back as if they were the phone's
+                let echo = format!("pc:{}:", self.id());
+                remote.playlists.retain(|(pid, _, _)| !pid.starts_with(&echo));
                 let newest = remote.events.iter().map(|(_, at)| *at).max().unwrap_or(device.events_mark);
                 let songs = remote.songs.clone();
                 let liked = remote.liked.len();
@@ -1603,7 +1615,7 @@ impl LinkHub {
         &self.stream
     }
 
-    // ---------------------------------------------------------------- steering another device
+    // steering another device
 
     pub async fn remote_start(&self, id: &str) -> Result<RemoteView, String> {
         let device = self.store.read().await.devices.iter().find(|d| d.id == id).cloned().ok_or("Not paired")?;
@@ -1642,7 +1654,7 @@ impl LinkHub {
         }
     }
 
-    // one call to the steered device: a get without a body, a post with one; the error says why it didn't go
+    // one call to the steered device, a get without a body or a post with one, and the error says why it didn't go
     pub async fn remote_call(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
         let target = self.remote.read().await.as_ref().map(|r| (r.id.clone(), r.name.clone())).ok_or("Not steering anything")?;
         let live = self.live_device(&target.0).await.ok_or_else(|| format!("{} isn't around", target.1))?;
@@ -1694,7 +1706,7 @@ impl LinkHub {
         self.emit("link://remote", snapshot);
     }
 
-    // a queue picked here plays on the steered device instead; a long one goes over as a window around the song picked
+    // a queue picked here plays on the steered device instead, and a long one goes over as a window around the picked song
     pub async fn remote_play(&self, songs: Vec<SongItem>, index: usize, position: f64, mode: &str, title: Option<String>) -> Result<(), String> {
         let playable: Vec<&SongItem> = songs.iter().collect();
         let (window, start) = if mode == "play" {
