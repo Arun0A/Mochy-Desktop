@@ -1,0 +1,125 @@
+// a small centred card that says what happened and offers what to do next, for playback errors, updates and anything that shouldn't just be a toast
+
+use super::Shell;
+use crate::gfx::{Color, Rect, Scene, TextSystem};
+use crate::theme::{bold, font, TEXT, TEXT_SECONDARY};
+use crate::ui::{col, div, icon, id, id_at, row, text, El, Ui};
+use crate::widgets::{bounce, hover};
+
+const CARD: Color = Color::hex(0x1c1c1e);
+const RED: Color = Color::hex(0xff453a);
+const WIDTH: f32 = 380.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AlertAction {
+    Retry,
+    Skip,
+    Dismiss,
+    InstallUpdate,
+    UpdateLater,
+}
+
+impl AlertAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Retry => "Try again",
+            Self::Skip => "Next song",
+            Self::Dismiss => "OK",
+            Self::InstallUpdate => "Update now",
+            Self::UpdateLater => "Later",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Tone {
+    Problem,
+    News,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Alert {
+    pub title: String,
+    pub message: String,
+    pub tone: Tone,
+    // the last one is the main button, drawn white
+    pub actions: Vec<AlertAction>,
+}
+
+impl Alert {
+    pub fn problem(title: impl Into<String>, message: impl Into<String>, actions: Vec<AlertAction>) -> Self {
+        Self { title: title.into(), message: message.into(), tone: Tone::Problem, actions }
+    }
+
+    pub fn news(title: impl Into<String>, message: impl Into<String>, actions: Vec<AlertAction>) -> Self {
+        Self { title: title.into(), message: message.into(), tone: Tone::News, actions }
+    }
+}
+
+// which button was pressed this frame if any, and a click on the dim around the card counts as the first, gentle one
+pub(super) fn clicked(shell: &Shell, ui: &Ui) -> Option<AlertAction> {
+    let alert = shell.alert.as_ref()?;
+    if ui.clicked(id("alert-scrim")) {
+        let gentle = alert.actions.first().copied().filter(|a| *a == AlertAction::UpdateLater);
+        return Some(gentle.unwrap_or(AlertAction::Dismiss));
+    }
+    alert.actions.iter().enumerate().find(|(i, _)| ui.clicked(id_at("alert-btn", *i))).map(|(_, a)| *a)
+}
+
+pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32) {
+    let open = ui.flag(id("alert"), shell.alert.is_some(), if shell.alert.is_some() { 0.38 } else { 0.24 });
+    if open < 0.001 {
+        return;
+    }
+    // the card stays readable while it fades out, so it keeps the last words it showed
+    if let Some(alert) = &shell.alert {
+        shell.alert_shown = Some(alert.clone());
+    }
+    let Some(alert) = shell.alert_shown.clone() else { return };
+    let full = Rect::new(0.0, 0.0, w, h);
+    scene.fill(full, 0.0, Color::BLACK.with_alpha(0.5 * open));
+    ui.render(scene, text_system, div().id(id("alert-scrim")).w_full().h_full(), full);
+
+    let badge_bg = if alert.tone == Tone::Problem { RED } else { Color::WHITE };
+    let badge_ink = if alert.tone == Tone::Problem { Color::WHITE } else { Color::BLACK };
+    let glyph = if alert.tone == Tone::Problem { "close" } else { "download" };
+    let badge = row()
+        .size(44.0, 44.0)
+        .radius(22.0)
+        .center()
+        .bg(badge_bg)
+        .scale(0.7 + 0.3 * open)
+        .child(icon(glyph, 18.0, badge_ink));
+
+    let count = alert.actions.len();
+    let mut buttons = row().w_full().gap(8.0).margin(18.0, 0.0, 0.0, 0.0);
+    for (i, action) in alert.actions.iter().enumerate() {
+        buttons = buttons.child(button(ui, i, action.label(), i + 1 == count));
+    }
+    let card = col()
+        .id(id("alert-card"))
+        .w(WIDTH)
+        .p(22.0)
+        .gap(6.0)
+        .radius(30.0)
+        .bg(CARD)
+        .stroke(1.0, Color::WHITE.with_alpha(0.08))
+        .shadow(24.0, 70.0, Color::BLACK.with_alpha(0.5 * open))
+        .opacity(open)
+        .scale(0.92 + 0.08 * open)
+        .offset(0.0, 14.0 * (1.0 - open))
+        .child(badge.margin(0.0, 0.0, 10.0, 0.0))
+        .child(text(alert.title.clone(), bold(19.0, TEXT).tracking(-0.02)))
+        .child(text(alert.message.clone(), font(14.0, TEXT_SECONDARY).line_height(1.38)))
+        .child(buttons);
+    let layer = row().w_full().h_full().center().child(card);
+    ui.render(scene, text_system, layer, full);
+}
+
+fn button<'a>(ui: &mut Ui, index: usize, label: &'static str, main: bool) -> El<'a> {
+    let me = id_at("alert-btn", index);
+    let lit = hover(ui, me);
+    let press = bounce(ui, me, 1.02, 0.95);
+    let (bg, fg) = if main { (Color::WHITE.with_alpha(0.9 + 0.1 * lit), Color::BLACK) } else { (Color::WHITE.with_alpha(0.09 + 0.07 * lit), TEXT) };
+    row().id(me).grow(1.0).h(42.0).radius(21.0).center().bg(bg).scale(press).child(text(label, bold(14.0, fg)))
+}

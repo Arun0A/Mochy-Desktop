@@ -1,0 +1,1496 @@
+// the core crate on a tokio thread of its own, the ui asks for things and picks up the answers between frames without ever waiting on the network
+
+use crate::audio::stream::StreamBuffer;
+use mochy_core::integrations::discord::{Activity, Discord, DiscordStatus};
+use mochy_core::integrations::scrobble::{self, Accounts, Listen};
+use mochy_core::library::{AppSettings, Library, LibrarySnapshot};
+use mochy_core::modules::{self, Module};
+use mochy_core::profiles::{self, Check, Registry};
+use mochy_core::updater::{self, Prepared, Release};
+use mochy_core::link::{DeviceView, LinkHub, LinkStateView, PairingView, PlayerMirror};
+use mochy_core::local::LocalMusic;
+use mochy_core::lyrics::models::{Lyrics, LyricsProvider, LyricsQuery};
+use mochy_core::lyrics::service::LyricsService;
+use mochy_core::youtube::innertube::InnerTube;
+use mochy_core::youtube::models::{ArtistPage, FeedSection, HomePage, MoodSection, NextResult, SongItem, StreamInfo, WatchEndpoint, YTItem};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// id for the local liked songs collection when opened from home or the library tab
+#[allow(dead_code)]
+pub const LOCAL_LIKED_ID: &str = "local:liked";
+
+// picked covers are cropped to a 720px square like the phone's export size
+const PICKED_COVER_SIZE: u32 = 720;
+const PICKED_COVER_QUALITY: u8 = 92;
+
+// songs download a megabyte at a time because youtube slows down long open ended reads
+const DOWNLOAD_CHUNK: u64 = 1 << 20;
+const DOWNLOAD_TRIES: usize = 3;
+// how many times a song's link is swapped for a fresh one before giving up on it
+const MAX_REFRESHES: usize = 3;
+const STREAM_TIMEOUT: Duration = Duration::from_secs(25);
+const IMAGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+// pixels ready for the gpu, premultiplied rgba plus colour stats worked out off the main thread
+pub struct Pixels {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub grid: Vec<f32>,
+    pub glare: Option<f32>,
+    pub theme: Option<[f32; 3]>,
+}
+
+// a song ready to play, with its bytes arriving in the background and what youtube says about it
+pub struct Playable {
+    pub buffer: Arc<StreamBuffer>,
+    pub duration: Option<f64>,
+    pub loudness_db: Option<f64>,
+}
+
+// an album or a playlist, the way their page shows it
+#[derive(Clone)]
+pub struct Collection {
+    pub title: String,
+    pub subtitle: String,
+    pub cover: Option<String>,
+    pub songs: Vec<SongItem>,
+}
+
+// which album or playlist to open, the id is youtube's browse id for albums and the playlist id for playlists
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CollectionId {
+    Album(String),
+    Playlist(String),
+}
+
+// storage numbers shown in settings -> storage
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StorageStats {
+    pub library_bytes: u64,
+    pub local_tracks: usize,
+    pub local_bytes: u64,
+    pub covers_bytes: u64,
+}
+
+pub enum Reply {
+    Home(Result<HomePage, String>),
+    Collection { id: CollectionId, result: Result<Collection, String> },
+    Image { key: String, pixels: Option<Pixels> },
+    // the lyrics found, and every source that answered, for the source picker
+    Lyrics { song_id: String, lyrics: Option<Lyrics>, picked: Option<LyricsProvider> },
+    // which sources have lyrics for a song and how well timed they are (3 word, 2 line, 1 plain)
+    LyricsScan { song_id: String, found: Vec<(LyricsProvider, i32)> },
+    Canvas { song_id: String, clip: Option<PathBuf> },
+    CollectionCanvas { key: String, clip: Option<PathBuf> },
+    Stream { song_id: String, result: Result<Playable, String> },
+    Next { song_id: String, result: Result<NextResult, String> },
+    // more songs for autoplay, carrying on the radio that seed started
+    More { seed: String, result: Result<NextResult, String> },
+    Settings(AppSettings),
+    Storage(StorageStats),
+    Toast(String),
+    Integration(IntegrationNews),
+    Update(UpdateNews),
+    Search { query: String, filter: Option<String>, result: Result<SearchOutcome, String> },
+    Moods(Result<Vec<MoodSection>, String>),
+    Category { browse_id: String, result: Result<Vec<YTItem>, String> },
+    Artist { id: String, result: Result<ArtistData, String> },
+    Profiles(ProfileNews),
+    Modules(Vec<Module>),
+    ArtistClip { id: String, clip: Option<PathBuf> },
+}
+
+// what came back from the profile list, either the list after a change, a passcode check, or a problem
+pub enum ProfileNews {
+    Changed(Registry),
+    Checked { id: String, result: Check },
+    Failed(String),
+}
+
+// changes to the profile list, passcodes are hashed slowly on purpose so all of it runs off the ui thread
+pub enum ProfileEdit {
+    Create(String),
+    Rename { id: String, name: String },
+    Delete(String),
+    Passcode { id: String, code: Option<String> },
+    Check { id: String, code: String },
+}
+
+// what a search found, the top answer and youtube's sections for all, or one flat list for a filter
+#[derive(Clone, Default)]
+pub struct SearchOutcome {
+    pub top: Option<YTItem>,
+    pub sections: Vec<FeedSection>,
+    pub items: Vec<YTItem>,
+}
+
+// an artist's page from youtube, with apple music's banner, bio and moving picture when it has them
+#[derive(Clone)]
+pub struct ArtistData {
+    pub page: ArtistPage,
+    pub apple: Option<crate::canvas::ArtistEditorial>,
+}
+
+// what github said about updates, and how a download is going
+pub enum UpdateNews {
+    Available(Release),
+    UpToDate { manual: bool },
+    CheckFailed { message: String, manual: bool },
+    Progress(f32),
+    Ready(Prepared),
+    Failed(String),
+}
+
+// what came back from the scrobble sites and their sign-ins
+pub enum IntegrationNews {
+    LastfmSignedIn { user: String, session: String },
+    LastfmFailed(String),
+    ListenbrainzChecked(Result<String, String>),
+    ScrobbleFailed(String),
+}
+
+// changes to the playlists made on this computer
+pub enum PlaylistEdit {
+    Add { song: SongItem, playlist_id: String, name: String },
+    Create { name: String, song: Option<SongItem> },
+    Delete(String),
+    TogglePin(String),
+}
+
+// which lyrics to fetch, the usual (a remembered pick or the best source), a fresh automatic search, or one source in particular
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LyricsPick {
+    Usual,
+    Auto,
+    Provider(LyricsProvider),
+}
+
+// library answers travel on their own channel so the shell can read them alongside network replies
+#[allow(dead_code)]
+pub enum LibraryReply {
+    Snapshot(LibrarySnapshot),
+    CoverError(String),
+}
+
+// mochy link and remote playback events coming back from the background hub
+#[allow(dead_code)]
+pub enum LinkReply {
+    State(LinkStateView),
+    Command(Value),
+    Toast(String),
+    PairResult(Result<DeviceView, String>),
+    PairingResult(Result<PairingView, String>),
+    SyncResult { id: String, result: Result<String, String> },
+    RemoteError(String),
+}
+
+enum Request {
+    Home,
+    Image { key: String, url: String, width: u32, height: u32, blur: f32 },
+    Lyrics(SongItem, LyricsPick),
+    LyricsScan(SongItem),
+    Canvas(SongItem),
+    CollectionCanvas { key: String, title: String, artist: String, first_song: Option<SongItem> },
+    Stream { song: SongItem, high_quality: bool, fresh: bool },
+    Next(String),
+    More { seed: String, continuation: Option<String> },
+    Collection(CollectionId),
+    Library,
+    SetPlaylistCover { playlist_id: String, cover: Option<String> },
+    PickPlaylistCover { playlist_id: String },
+    ToggleLike(SongItem),
+    Playlist(PlaylistEdit),
+    RecordPlay(SongItem),
+    RecordListen { song: SongItem, started_ms: i64, listened_ms: i64 },
+    GetSettings,
+    UpdateSettings(AppSettings),
+    StorageStats,
+    ClearCache,
+    ExportUserData,
+    ImportUserData,
+    PickMusicFolder,
+    RescanLocal,
+    LinkState,
+    LinkOpenPairing,
+    LinkClosePairing,
+    LinkPair { peer_id: Option<String>, address: Option<String>, code: String },
+    LinkUpdateDevice { id: String, patch: Value },
+    LinkUnlink(String),
+    LinkSync(String),
+    LinkRemoteStart(String),
+    LinkRemoteStop,
+    LinkRemoteWatch(bool),
+    LinkRemoteCommand { action: String, position: Option<f64> },
+    LinkRemoteQueue { action: String, index: i64 },
+    LinkRemotePlay { songs: Vec<SongItem>, index: usize, position: f64, mode: String, title: Option<String> },
+    LinkUpdatePlayer(PlayerMirror),
+    NowPlaying(Accounts, Listen),
+    Scrobble(Accounts, Listen),
+    LastfmConnect { key: String, secret: String },
+    ListenbrainzCheck(String),
+    CheckUpdate { previews: bool, manual: bool },
+    Search { query: String, filter: Option<String> },
+    Moods,
+    Category { browse_id: String, params: Option<String> },
+    Artist(String),
+    Profile(ProfileEdit),
+    Modules,
+    ModuleAdd(String),
+    ModuleSave(Module),
+    ModuleRemove(String),
+    ArtistClip { id: String, url: String },
+    DownloadUpdate(Release),
+}
+
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+pub struct Backend {
+    requests: tokio::sync::mpsc::UnboundedSender<Request>,
+    discord: Discord,
+    replies: mpsc::Receiver<Reply>,
+    library_replies: mpsc::Receiver<LibraryReply>,
+    link_replies: mpsc::Receiver<LinkReply>,
+}
+
+impl Backend {
+    // wake is called whenever an answer lands, so an idle window knows to draw it
+    pub fn start(wake: Wake) -> Result<Self, String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("mochy-core")
+            .build()
+            .map_err(|e| format!("Couldn't start the background worker ({e})."))?;
+        let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel::<Request>();
+        let (outgoing, replies) = mpsc::channel();
+        let (lib_outgoing, library_replies) = mpsc::channel();
+        let (link_outgoing, link_replies) = mpsc::channel();
+        let req_loop = requests.clone();
+        std::thread::Builder::new()
+            .name("mochy-backend".into())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    let innertube = InnerTube::new();
+                    let lyrics = LyricsService::new(innertube.clone());
+                    let library = Library::new();
+                    let local = LocalMusic::new(&library.data_dir());
+                    let mods = Arc::new(tokio::sync::RwLock::new(modules::load(&library.data_dir())));
+                    let link = LinkHub::new(library.clone(), local.clone());
+
+                    // start mochy link in the background so pairing, mDNS, remote control and library sync stay live
+                    let ev_link = link_outgoing.clone();
+                    let ev_wake = wake.clone();
+                    let ev_req = req_loop.clone();
+                    let ev_lib = lib_outgoing.clone();
+                    let lib_for_ev = library.clone();
+                    link.start(env!("CARGO_PKG_VERSION"), move |event, payload| {
+                        match event {
+                            "link://changed" | "link://remote" | "link://paired" | "link://controller" => {
+                                let _ = ev_req.send(Request::LinkState);
+                            }
+                            "link://command" => {
+                                if ev_link.send(LinkReply::Command(payload)).is_ok() {
+                                    ev_wake();
+                                }
+                            }
+                            "link://toast" => {
+                                if let Some(msg) = payload.as_str().or_else(|| payload.get("message").and_then(|v| v.as_str())) {
+                                    if ev_link.send(LinkReply::Toast(msg.to_string())).is_ok() {
+                                        ev_wake();
+                                    }
+                                }
+                            }
+                            "library://changed" => {
+                                let _ = ev_req.send(Request::Library);
+                            }
+                            "settings://changed" => {
+                                let _ = ev_req.send(Request::GetSettings);
+                            }
+                            _ => {}
+                        }
+                        let _ = (&ev_lib, &lib_for_ev);
+                    })
+                    .await;
+                    link.window_shown();
+
+                    // send initial settings and link state right away
+                    let initial_settings = library.get_settings().await;
+                    let _ = outgoing.send(Reply::Settings(initial_settings.clone()));
+                    let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                    wake();
+
+                    // rescan local music folders in the background without blocking startup
+                    {
+                        let local_bg = local.clone();
+                        let folders = initial_settings.shared_folders.clone();
+                        let req_bg = req_loop.clone();
+                        tokio::spawn(async move {
+                            if !folders.is_empty() {
+                                local_bg.rescan(folders).await;
+                                let _ = req_bg.send(Request::LinkState);
+                            }
+                        });
+                    }
+
+                    while let Some(request) = incoming.recv().await {
+                        let mods = mods.clone();
+                        let (innertube, lyrics, library, local, link, outgoing, lib_outgoing, link_outgoing, wake) = (
+                            innertube.clone(),
+                            lyrics.clone(),
+                            library.clone(),
+                            local.clone(),
+                            link.clone(),
+                            outgoing.clone(),
+                            lib_outgoing.clone(),
+                            link_outgoing.clone(),
+                            wake.clone(),
+                        );
+                        tokio::spawn(async move {
+                            let reply = match request {
+                                Request::Home => Some(Reply::Home(innertube.home(None).await)),
+                                Request::Image { key, url, width, height, blur } => {
+                                    Some(Reply::Image { key, pixels: fetch_image(&innertube, url, width, height, blur).await })
+                                }
+                                Request::Lyrics(song, pick) => {
+                                    let song_id = song.id.clone();
+                                    let query = LyricsQuery::from_song(&song, None, None);
+                                    let (mut best, picked) = match pick {
+                                        LyricsPick::Provider(p) => {
+                                            let found = lyrics.all_candidates(query, &[p]).await.into_iter().next().map(|c| c.lyrics);
+                                            if let Some(l) = found.clone() {
+                                                lyrics.choose(l, &song_id).await;
+                                            }
+                                            (found, Some(p))
+                                        }
+                                        LyricsPick::Auto | LyricsPick::Usual => {
+                                            if matches!(pick, LyricsPick::Auto) {
+                                                lyrics.forget(&song_id).await;
+                                            }
+                                            // lyrics modules come before the built-in sources while they're on
+                                            let mut from_module = None;
+                                            for module in mods.read().await.iter().filter(|m| m.enabled && m.has_lyrics()) {
+                                                if let Some(found) = modules::lyrics(&innertube.http, module, &track_of(&song)).await {
+                                                    from_module = Some(found);
+                                                    break;
+                                                }
+                                            }
+                                            match from_module {
+                                                Some(found) => (Some(found), None),
+                                                None => {
+                                                    let settings = library.get_settings().await;
+                                                    let providers = settings.ordered_enabled_providers();
+                                                    let order_first = settings.prefs.pointer("/nowPlaying/lyricsOrderOverride").and_then(Value::as_bool).unwrap_or(false);
+                                                    (lyrics.lyrics(query, &providers, order_first).await.best, None)
+                                                }
+                                            }
+                                        }
+                                    };
+                                    if let Some(ref mut found) = best {
+                                        crate::shell::romanize::populate_romanisation(found).await;
+                                    }
+                                    Some(Reply::Lyrics { song_id, lyrics: best, picked })
+                                }
+                                Request::LyricsScan(song) => {
+                                    let song_id = song.id.clone();
+                                    let providers = library.get_settings().await.ordered_enabled_providers();
+                                    let all = lyrics.all_candidates(LyricsQuery::from_song(&song, None, None), &providers).await;
+                                    Some(Reply::LyricsScan { song_id, found: all.iter().map(|c| (c.provider, c.lyrics.sync_raw)).collect() })
+                                }
+                                Request::Canvas(song) => {
+                                    let clip = crate::canvas::song_clip(&innertube.http, &song).await;
+                                    Some(Reply::Canvas { song_id: song.id, clip })
+                                }
+                                Request::CollectionCanvas { key, title, artist, first_song } => {
+                                    let clip = crate::canvas::collection_clip(&innertube.http, &key, &title, &artist, first_song.as_ref()).await;
+                                    Some(Reply::CollectionCanvas { key, clip })
+                                }
+                                Request::Stream { song, high_quality, fresh } => {
+                                    let song_id = song.id.clone();
+                                    if fresh {
+                                        innertube.invalidate_stream(&song_id).await;
+                                    }
+                                    // a module that plays songs gets the first go, and youtube plays what none of them have
+                                    let sources: Vec<Module> = mods.read().await.iter().filter(|m| m.enabled && m.plays_songs()).cloned().collect();
+                                    let mut result = None;
+                                    if song.source.is_none() {
+                                        for module in &sources {
+                                            if let Some(found) = modules::find_stream(&innertube.http, module, &track_of(&song)).await {
+                                                if library.get_settings().await.prefs.pointer("/advanced/showStreamSourceToast").and_then(Value::as_bool) == Some(true) {
+                                                    let _ = outgoing.send(Reply::Toast(format!("Playing from {}.", found.module)));
+                                                }
+                                                result = Some(Ok(start_module_stream(&innertube, &song_id, found)));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let result = match result {
+                                        Some(r) => r,
+                                        None => start_stream(&innertube, &song_id, high_quality).await,
+                                    };
+                                    Some(Reply::Stream { song_id, result })
+                                }
+                                Request::Collection(id) => {
+                                    let result = load_collection(&innertube, &library, &id).await;
+                                    Some(Reply::Collection { id, result })
+                                }
+                                // youtube music's own radio for the song, the queue that plays after a single pick
+                                Request::Next(song_id) => {
+                                    let endpoint = WatchEndpoint {
+                                        video_id: Some(song_id.clone()),
+                                        playlist_id: Some(format!("RDAMVM{song_id}")),
+                                        params: Some("wAEB".into()),
+                                        index: None,
+                                    };
+                                    Some(Reply::Next { result: innertube.next(endpoint, None).await, song_id })
+                                }
+                                // the radio's next page when there is one, otherwise a fresh radio from the queue's last song
+                                Request::More { seed, continuation } => {
+                                    let endpoint = WatchEndpoint {
+                                        video_id: Some(seed.clone()),
+                                        playlist_id: Some(format!("RDAMVM{seed}")),
+                                        params: Some("wAEB".into()),
+                                        index: None,
+                                    };
+                                    Some(Reply::More { result: innertube.next(endpoint, continuation).await, seed })
+                                }
+                                Request::Library => {
+                                    library.reload().await;
+                                    if lib_outgoing.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::SetPlaylistCover { playlist_id, cover } => {
+                                    library.reload().await;
+                                    library.set_playlist_cover(&playlist_id, cover).await;
+                                    if lib_outgoing.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::PickPlaylistCover { playlist_id } => {
+                                    pick_and_save_cover(&library, &playlist_id, &lib_outgoing, &wake).await;
+                                    None
+                                }
+                                Request::Playlist(edit) => {
+                                    let note = match edit {
+                                        PlaylistEdit::Add { song, playlist_id, name } => {
+                                            library.add_to_playlist(song, &playlist_id).await;
+                                            Some(format!("Added to {name}."))
+                                        }
+                                        PlaylistEdit::Create { name, song } => {
+                                            let made = library.create_playlist(name.clone()).await;
+                                            if let Some(song) = song {
+                                                library.add_to_playlist(song, &made.id).await;
+                                            }
+                                            Some(format!("Made \u{201c}{name}\u{201d}."))
+                                        }
+                                        PlaylistEdit::Delete(id) => {
+                                            library.delete_playlist(&id).await;
+                                            Some("Playlist deleted.".to_string())
+                                        }
+                                        PlaylistEdit::TogglePin(id) => {
+                                            library.toggle_pin(&id).await;
+                                            None
+                                        }
+                                    };
+                                    if lib_outgoing.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
+                                        wake();
+                                    }
+                                    note.map(Reply::Toast)
+                                }
+                                Request::ToggleLike(song) => {
+                                    library.toggle_like(song).await;
+                                    if lib_outgoing.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::RecordPlay(song) => {
+                                    library.record_play(song).await;
+                                    None
+                                }
+                                Request::RecordListen { song, started_ms, listened_ms } => {
+                                    library.record_listen(song, started_ms, listened_ms).await;
+                                    None
+                                }
+                                Request::GetSettings => Some(Reply::Settings(library.get_settings().await)),
+                                Request::UpdateSettings(settings) => {
+                                    let prev_folders = library.get_settings().await.shared_folders;
+                                    let saved = library.update_settings(settings).await;
+                                    if saved.shared_folders != prev_folders {
+                                        local.rescan(saved.shared_folders.clone()).await;
+                                        let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                    }
+                                    Some(Reply::Settings(saved))
+                                }
+                                Request::StorageStats => Some(Reply::Storage(compute_storage(&library, &local).await)),
+                                Request::ClearCache => {
+                                    let cleared = clear_covers_cache(&library);
+                                    let stats = compute_storage(&library, &local).await;
+                                    let _ = outgoing.send(Reply::Storage(stats));
+                                    Some(Reply::Toast(if cleared > 0 {
+                                        format!("Cleared cached files ({} freed).", format_bytes(cleared))
+                                    } else {
+                                        "Cache is already clean.".into()
+                                    }))
+                                }
+                                Request::ExportUserData => {
+                                    export_user_data(&library, &outgoing, &wake).await;
+                                    None
+                                }
+                                Request::ImportUserData => {
+                                    import_user_data(&library, &outgoing, &lib_outgoing, &wake).await;
+                                    None
+                                }
+                                Request::PickMusicFolder => {
+                                    if let Some(folder) = rfd::AsyncFileDialog::new().set_title("Add a music folder").pick_folder().await {
+                                        let path = folder.path().to_string_lossy().into_owned();
+                                        let mut s = library.get_settings().await;
+                                        if !s.shared_folders.contains(&path) {
+                                            s.shared_folders.push(path);
+                                            let saved = library.update_settings(s).await;
+                                            local.rescan(saved.shared_folders.clone()).await;
+                                            let _ = outgoing.send(Reply::Settings(saved));
+                                            let _ = outgoing.send(Reply::Storage(compute_storage(&library, &local).await));
+                                            let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                            wake();
+                                        }
+                                    }
+                                    None
+                                }
+                                Request::RescanLocal => {
+                                    let folders = library.get_settings().await.shared_folders;
+                                    let count = local.rescan(folders).await;
+                                    let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                    let _ = outgoing.send(Reply::Storage(compute_storage(&library, &local).await));
+                                    Some(Reply::Toast(format!("Indexed {count} local tracks.")))
+                                }
+                                Request::LinkState => {
+                                    if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::LinkOpenPairing => {
+                                    let res = link.open_pairing().await;
+                                    let _ = link_outgoing.send(LinkReply::PairingResult(res));
+                                    let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                    wake();
+                                    None
+                                }
+                                Request::LinkClosePairing => {
+                                    link.close_pairing().await;
+                                    if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::LinkPair { peer_id, address, code } => {
+                                    let res = link.pair(peer_id, address, code).await;
+                                    let _ = link_outgoing.send(LinkReply::PairResult(res));
+                                    let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                    wake();
+                                    None
+                                }
+                                Request::LinkUpdateDevice { id, patch } => {
+                                    link.update_device(&id, patch).await;
+                                    if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::LinkUnlink(id) => {
+                                    link.unlink(&id).await;
+                                    if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::LinkSync(id) => {
+                                    let result = link.sync(&id).await;
+                                    let _ = link_outgoing.send(LinkReply::SyncResult { id, result });
+                                    let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                    let _ = lib_outgoing.send(LibraryReply::Snapshot(library.snapshot().await));
+                                    wake();
+                                    None
+                                }
+                                Request::LinkRemoteStart(id) => {
+                                    if let Err(e) = link.remote_start(&id).await {
+                                        let _ = link_outgoing.send(LinkReply::RemoteError(e));
+                                    }
+                                    let _ = link_outgoing.send(LinkReply::State(link.state().await));
+                                    wake();
+                                    None
+                                }
+                                Request::LinkRemoteStop => {
+                                    link.remote_stop().await;
+                                    if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::LinkRemoteWatch(open) => {
+                                    link.remote_watch(open);
+                                    if open {
+                                        link.poll_remote().await;
+                                        if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
+                                            wake();
+                                        }
+                                    }
+                                    None
+                                }
+                                Request::LinkRemoteCommand { action, position } => {
+                                    let mut body = json!({ "action": action });
+                                    if let Some(pos) = position {
+                                        body["position"] = json!((pos * 1000.0).round() as i64);
+                                    }
+                                    if let Err(e) = link.remote_call("/control", Some(body)).await {
+                                        let _ = link_outgoing.send(LinkReply::RemoteError(e));
+                                    }
+                                    link.poll_remote().await;
+                                    if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::LinkRemoteQueue { action, index } => {
+                                    let path = if action == "remove" { "/remove" } else { "/jump" };
+                                    if let Err(e) = link.remote_call(path, Some(json!({ "index": index }))).await {
+                                        let _ = link_outgoing.send(LinkReply::RemoteError(e));
+                                    }
+                                    link.poll_remote().await;
+                                    if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::LinkRemotePlay { songs, index, position, mode, title } => {
+                                    if let Err(e) = link.remote_play(songs, index, position, &mode, title).await {
+                                        let _ = link_outgoing.send(LinkReply::RemoteError(e));
+                                    }
+                                    link.poll_remote().await;
+                                    if link_outgoing.send(LinkReply::State(link.state().await)).is_ok() {
+                                        wake();
+                                    }
+                                    None
+                                }
+                                Request::LinkUpdatePlayer(mirror) => {
+                                    link.update_player(mirror).await;
+                                    None
+                                }
+                                Request::NowPlaying(accounts, listen) => {
+                                    scrobble::now_playing(&innertube.http, &accounts, &listen).await;
+                                    None
+                                }
+                                Request::Scrobble(accounts, listen) => match scrobble::scrobble(&innertube.http, &accounts, &listen).await {
+                                    Ok(()) => None,
+                                    Err(site) => Some(Reply::Integration(IntegrationNews::ScrobbleFailed(site))),
+                                },
+                                Request::LastfmConnect { key, secret } => Some(Reply::Integration(lastfm_sign_in(&innertube.http, &key, &secret).await)),
+                                Request::Search { query, filter } => {
+                                    let result = match filter.as_deref() {
+                                        None => innertube.search_summary(&query).await.map(|s| SearchOutcome { top: s.top, sections: s.sections, items: Vec::new() }),
+                                        Some(f) => innertube.search(&query, f).await.map(|r| SearchOutcome { items: r.items, ..SearchOutcome::default() }),
+                                    };
+                                    Some(Reply::Search { query, filter, result: result.map_err(|_| "Couldn't search right now. Check your connection and try again.".to_string()) })
+                                }
+                                Request::Moods => Some(Reply::Moods(innertube.moods_and_genres().await.map_err(|_| "Couldn't load the categories.".to_string()))),
+                                Request::Category { browse_id, params } => {
+                                    let result = innertube.browse_section(&browse_id, params.as_deref()).await.map_err(|_| "Couldn't open this category. Try again.".to_string());
+                                    Some(Reply::Category { browse_id, result })
+                                }
+                                Request::Artist(id) => {
+                                    let result = match innertube.artist(&id).await {
+                                        Ok(page) => {
+                                            let apple = crate::canvas::lookup_artist_editorial(&innertube.http, &page.artist.title).await;
+                                            Ok(ArtistData { page, apple })
+                                        }
+                                        Err(_) => Err("Couldn't open this artist. Check your connection and try again.".to_string()),
+                                    };
+                                    Some(Reply::Artist { id, result })
+                                }
+                                Request::ArtistClip { id, url } => {
+                                    let clip = crate::canvas::save_clip(&innertube.http, format!("artist_{id}"), url, 540, 20).await;
+                                    Some(Reply::ArtistClip { id, clip })
+                                }
+                                Request::Modules => Some(Reply::Modules(mods.read().await.clone())),
+                                Request::ModuleAdd(link) => match modules::fetch(&innertube.http, &link).await {
+                                    Ok(module) => {
+                                        let mut list = mods.write().await;
+                                        let name = module.name.clone();
+                                        list.retain(|m| m.id != module.id);
+                                        list.push(module);
+                                        let _ = modules::save(&library.data_dir(), &list);
+                                        let _ = outgoing.send(Reply::Toast(format!("Added {name}.")));
+                                        Some(Reply::Modules(list.clone()))
+                                    }
+                                    Err(message) => Some(Reply::Toast(message)),
+                                },
+                                Request::ModuleSave(module) => {
+                                    let mut list = mods.write().await;
+                                    if let Some(slot) = list.iter_mut().find(|m| m.id == module.id) {
+                                        *slot = module;
+                                    }
+                                    let _ = modules::save(&library.data_dir(), &list);
+                                    Some(Reply::Modules(list.clone()))
+                                }
+                                Request::ModuleRemove(id) => {
+                                    let mut list = mods.write().await;
+                                    list.retain(|m| m.id != id);
+                                    let _ = modules::save(&library.data_dir(), &list);
+                                    Some(Reply::Modules(list.clone()))
+                                }
+                                Request::Profile(edit) => {
+                                    let news = tokio::task::spawn_blocking(move || match edit {
+                                        ProfileEdit::Create(name) => profiles::create(&name).map(|_| ProfileNews::Changed(profiles::load())).unwrap_or_else(ProfileNews::Failed),
+                                        ProfileEdit::Rename { id, name } => profiles::rename(&id, &name).map(|_| ProfileNews::Changed(profiles::load())).unwrap_or_else(ProfileNews::Failed),
+                                        ProfileEdit::Delete(id) => profiles::delete(&id).map(|_| ProfileNews::Changed(profiles::load())).unwrap_or_else(ProfileNews::Failed),
+                                        ProfileEdit::Passcode { id, code } => profiles::set_passcode(&id, code.as_deref()).map(|_| ProfileNews::Changed(profiles::load())).unwrap_or_else(ProfileNews::Failed),
+                                        ProfileEdit::Check { id, code } => ProfileNews::Checked { result: profiles::check(&id, &code), id },
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| ProfileNews::Failed("Something went wrong with the profiles. Try again.".into()));
+                                    Some(Reply::Profiles(news))
+                                }
+                                Request::CheckUpdate { previews, manual } => {
+                                    let news = match updater::check(&innertube.http, env!("CARGO_PKG_VERSION"), previews).await {
+                                        Ok(Some(release)) => UpdateNews::Available(release),
+                                        Ok(None) => UpdateNews::UpToDate { manual },
+                                        Err(message) => UpdateNews::CheckFailed { message, manual },
+                                    };
+                                    Some(Reply::Update(news))
+                                }
+                                Request::DownloadUpdate(release) => {
+                                    // progress goes out every couple of percent so the settings card moves without flooding the ui
+                                    let last = std::sync::atomic::AtomicU32::new(0);
+                                    let (tx, wk) = (outgoing.clone(), wake.clone());
+                                    let result = updater::download(&innertube.http, &release, |p| {
+                                        let step = (p * 50.0) as u32;
+                                        if last.swap(step, std::sync::atomic::Ordering::Relaxed) != step && tx.send(Reply::Update(UpdateNews::Progress(p))).is_ok() {
+                                            wk();
+                                        }
+                                    })
+                                    .await;
+                                    Some(Reply::Update(match result {
+                                        Ok(prepared) => UpdateNews::Ready(prepared),
+                                        Err(message) => UpdateNews::Failed(message),
+                                    }))
+                                }
+                                Request::ListenbrainzCheck(token) => {
+                                    Some(Reply::Integration(IntegrationNews::ListenbrainzChecked(scrobble::listenbrainz_user(&innertube.http, &token).await)))
+                                }
+                            };
+                            if let Some(reply) = reply {
+                                if outgoing.send(reply).is_ok() {
+                                    wake();
+                                }
+                            }
+                        });
+                    }
+                });
+            })
+            .map_err(|e| format!("Couldn't start the background worker ({e})."))?;
+        let discord = Discord::start(option_env!("DISCORD_CLIENT_ID").unwrap_or_default().to_string());
+        Ok(Self { requests, discord, replies, library_replies, link_replies })
+    }
+
+    pub fn home(&self) {
+        let _ = self.requests.send(Request::Home);
+    }
+
+    // blur softens it after scaling, for backdrops built from a tiny copy
+    pub fn image(&self, key: String, url: String, width: u32, height: u32, blur: f32) {
+        let _ = self.requests.send(Request::Image { key, url, width, height, blur });
+    }
+
+    pub fn lyrics(&self, song: SongItem, pick: LyricsPick) {
+        let _ = self.requests.send(Request::Lyrics(song, pick));
+    }
+
+    // asks every enabled source, for the source picker's list
+    pub fn lyrics_scan(&self, song: SongItem) {
+        let _ = self.requests.send(Request::LyricsScan(song));
+    }
+
+    pub fn canvas(&self, song: SongItem) {
+        let _ = self.requests.send(Request::Canvas(song));
+    }
+
+    pub fn collection_canvas(&self, key: String, title: String, artist: String, first_song: Option<SongItem>) {
+        let _ = self.requests.send(Request::CollectionCanvas { key, title, artist, first_song });
+    }
+
+    // fresh skips the link youtube gave last time, for a retry after it stopped working
+    pub fn stream(&self, song: &SongItem, high_quality: bool, fresh: bool) {
+        let _ = self.requests.send(Request::Stream { song: song.clone(), high_quality, fresh });
+    }
+
+    pub fn modules(&self) {
+        let _ = self.requests.send(Request::Modules);
+    }
+
+    pub fn module_add(&self, link: String) {
+        let _ = self.requests.send(Request::ModuleAdd(link));
+    }
+
+    pub fn module_save(&self, module: Module) {
+        let _ = self.requests.send(Request::ModuleSave(module));
+    }
+
+    pub fn module_remove(&self, id: String) {
+        let _ = self.requests.send(Request::ModuleRemove(id));
+    }
+
+    pub fn more(&self, seed: &str, continuation: Option<String>) {
+        let _ = self.requests.send(Request::More { seed: seed.to_string(), continuation });
+    }
+
+    pub fn collection(&self, id: CollectionId) {
+        let _ = self.requests.send(Request::Collection(id));
+    }
+
+    pub fn next(&self, song_id: &str) {
+        let _ = self.requests.send(Request::Next(song_id.to_string()));
+    }
+
+    pub fn library(&self) {
+        let _ = self.requests.send(Request::Library);
+    }
+
+    pub fn set_playlist_cover(&self, playlist_id: String, cover: Option<String>) {
+        let _ = self.requests.send(Request::SetPlaylistCover { playlist_id, cover });
+    }
+
+    pub fn pick_playlist_cover(&self, playlist_id: String) {
+        let _ = self.requests.send(Request::PickPlaylistCover { playlist_id });
+    }
+
+    pub fn playlist(&self, edit: PlaylistEdit) {
+        let _ = self.requests.send(Request::Playlist(edit));
+    }
+
+    pub fn toggle_like(&self, song: SongItem) {
+        let _ = self.requests.send(Request::ToggleLike(song));
+    }
+
+    // how long a finished song was really heard, for the stats here and on paired devices
+    pub fn record_listen(&self, song: SongItem, started_ms: i64, listened_ms: i64) {
+        let _ = self.requests.send(Request::RecordListen { song, started_ms, listened_ms });
+    }
+
+    pub fn record_play(&self, song: SongItem) {
+        let _ = self.requests.send(Request::RecordPlay(song));
+    }
+
+    pub fn update_settings(&self, settings: AppSettings) {
+        let _ = self.requests.send(Request::UpdateSettings(settings));
+    }
+
+    pub fn storage_stats(&self) {
+        let _ = self.requests.send(Request::StorageStats);
+    }
+
+    pub fn clear_cache(&self) {
+        let _ = self.requests.send(Request::ClearCache);
+    }
+
+    pub fn export_user_data(&self) {
+        let _ = self.requests.send(Request::ExportUserData);
+    }
+
+    pub fn import_user_data(&self) {
+        let _ = self.requests.send(Request::ImportUserData);
+    }
+
+    pub fn pick_music_folder(&self) {
+        let _ = self.requests.send(Request::PickMusicFolder);
+    }
+
+    pub fn rescan_local(&self) {
+        let _ = self.requests.send(Request::RescanLocal);
+    }
+
+    pub fn link_state(&self) {
+        let _ = self.requests.send(Request::LinkState);
+    }
+
+    pub fn link_open_pairing(&self) {
+        let _ = self.requests.send(Request::LinkOpenPairing);
+    }
+
+    pub fn link_close_pairing(&self) {
+        let _ = self.requests.send(Request::LinkClosePairing);
+    }
+
+    pub fn link_pair(&self, peer_id: Option<String>, address: Option<String>, code: String) {
+        let _ = self.requests.send(Request::LinkPair { peer_id, address, code });
+    }
+
+    pub fn link_update_device(&self, id: String, patch: Value) {
+        let _ = self.requests.send(Request::LinkUpdateDevice { id, patch });
+    }
+
+    pub fn link_unlink(&self, id: String) {
+        let _ = self.requests.send(Request::LinkUnlink(id));
+    }
+
+    pub fn link_sync(&self, id: String) {
+        let _ = self.requests.send(Request::LinkSync(id));
+    }
+
+    pub fn link_remote_start(&self, id: String) {
+        let _ = self.requests.send(Request::LinkRemoteStart(id));
+    }
+
+    pub fn link_remote_stop(&self) {
+        let _ = self.requests.send(Request::LinkRemoteStop);
+    }
+
+    pub fn link_remote_watch(&self, open: bool) {
+        let _ = self.requests.send(Request::LinkRemoteWatch(open));
+    }
+
+    pub fn link_remote_command(&self, action: &str, position: Option<f64>) {
+        let _ = self.requests.send(Request::LinkRemoteCommand { action: action.to_string(), position });
+    }
+
+    pub fn link_remote_queue(&self, action: &str, index: i64) {
+        let _ = self.requests.send(Request::LinkRemoteQueue { action: action.to_string(), index });
+    }
+
+    pub fn link_remote_play(&self, songs: Vec<SongItem>, index: usize, position: f64, mode: &str, title: Option<String>) {
+        let _ = self.requests.send(Request::LinkRemotePlay { songs, index, position, mode: mode.to_string(), title });
+    }
+
+    pub fn link_update_player(&self, mirror: PlayerMirror) {
+        let _ = self.requests.send(Request::LinkUpdatePlayer(mirror));
+    }
+
+    pub fn now_playing(&self, accounts: Accounts, listen: Listen) {
+        let _ = self.requests.send(Request::NowPlaying(accounts, listen));
+    }
+
+    pub fn scrobble(&self, accounts: Accounts, listen: Listen) {
+        let _ = self.requests.send(Request::Scrobble(accounts, listen));
+    }
+
+    pub fn lastfm_connect(&self, key: String, secret: String) {
+        let _ = self.requests.send(Request::LastfmConnect { key, secret });
+    }
+
+    // none searches everything at once, a filter (songs, videos, albums, artists, playlists) asks for one kind
+    pub fn search(&self, query: &str, filter: Option<&str>) {
+        let _ = self.requests.send(Request::Search { query: query.to_string(), filter: filter.map(str::to_string) });
+    }
+
+    pub fn moods(&self) {
+        let _ = self.requests.send(Request::Moods);
+    }
+
+    pub fn category(&self, browse_id: &str, params: Option<&str>) {
+        let _ = self.requests.send(Request::Category { browse_id: browse_id.to_string(), params: params.map(str::to_string) });
+    }
+
+    pub fn artist(&self, id: &str) {
+        let _ = self.requests.send(Request::Artist(id.to_string()));
+    }
+
+    pub fn artist_clip(&self, id: &str, url: &str) {
+        let _ = self.requests.send(Request::ArtistClip { id: id.to_string(), url: url.to_string() });
+    }
+
+    pub fn profile(&self, edit: ProfileEdit) {
+        let _ = self.requests.send(Request::Profile(edit));
+    }
+
+    pub fn check_update(&self, previews: bool, manual: bool) {
+        let _ = self.requests.send(Request::CheckUpdate { previews, manual });
+    }
+
+    pub fn download_update(&self, release: Release) {
+        let _ = self.requests.send(Request::DownloadUpdate(release));
+    }
+
+    pub fn listenbrainz_check(&self, token: String) {
+        let _ = self.requests.send(Request::ListenbrainzCheck(token));
+    }
+
+    // discord's status lives on its own thread, these only pass a wish along
+    pub fn presence(&self, activity: Option<Activity>) {
+        self.discord.set(activity);
+    }
+
+    pub fn discord_client(&self, id: String) {
+        self.discord.set_client_id(id);
+    }
+
+    pub fn discord_status(&self) -> DiscordStatus {
+        self.discord.status()
+    }
+
+    // everything that's landed since the last frame
+    pub fn replies(&self) -> mpsc::TryIter<'_, Reply> {
+        self.replies.try_iter()
+    }
+
+    pub fn library_replies(&self) -> mpsc::TryIter<'_, LibraryReply> {
+        self.library_replies.try_iter()
+    }
+
+    pub fn link_replies(&self) -> mpsc::TryIter<'_, LinkReply> {
+        self.link_replies.try_iter()
+    }
+}
+
+// last.fm sign in trades a token approved in the browser for a session, waiting up to three minutes for the approval
+async fn lastfm_sign_in(http: &reqwest::Client, key: &str, secret: &str) -> IntegrationNews {
+    if key.trim().is_empty() || secret.trim().is_empty() {
+        return IntegrationNews::LastfmFailed("Add a Last.fm API key and secret first.".into());
+    }
+    let token = match scrobble::lastfm_token(http, key, secret).await {
+        Ok(t) => t,
+        Err(e) => return IntegrationNews::LastfmFailed(format!("Last.fm said: {e}")),
+    };
+    if !mochy_core::integrations::open_in_browser(&scrobble::lastfm_approve_url(key, &token)) {
+        return IntegrationNews::LastfmFailed("Couldn't open your browser for Last.fm.".into());
+    }
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if let Some((user, session)) = scrobble::lastfm_session(http, key, secret, &token).await {
+            return IntegrationNews::LastfmSignedIn { user, session };
+        }
+    }
+    IntegrationNews::LastfmFailed("Last.fm wasn't approved in time. Try connecting again.".into())
+}
+
+async fn load_collection(innertube: &InnerTube, library: &Library, id: &CollectionId) -> Result<Collection, String> {
+    let sorry = |_| "Couldn't open this. Check your connection and try again.".to_string();
+    match id {
+        CollectionId::Album(browse_id) => {
+            let page = innertube.album(browse_id).await.map_err(sorry)?;
+            let artists = page.album.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+            let subtitle = match (artists.is_empty(), page.album.year) {
+                (false, Some(y)) => format!("{artists} · {y}"),
+                (false, None) => artists,
+                (true, Some(y)) => y.to_string(),
+                (true, None) => "Album".into(),
+            };
+            Ok(Collection { title: page.album.title, subtitle, cover: Some(page.album.thumbnail), songs: page.songs })
+        }
+        CollectionId::Playlist(playlist_id) => {
+            if playlist_id == LOCAL_LIKED_ID {
+                library.reload().await;
+                let snap = library.snapshot().await;
+                let cover = snap.liked_songs.first().map(|s| s.thumbnail.clone()).filter(|u| !u.is_empty());
+                let subtitle = song_count_label(snap.liked_songs.len());
+                return Ok(Collection { title: "Liked songs".into(), subtitle, cover, songs: snap.liked_songs });
+            }
+            if let Some((title, cover_choice, songs)) = library.playlist_songs(playlist_id).await {
+                let picked = cover_choice.filter(|c| local_image_path(c).is_some());
+                let cover = picked.or_else(|| songs.first().map(|s| s.thumbnail.clone()).filter(|u| !u.is_empty()));
+                return Ok(Collection { title, subtitle: song_count_label(songs.len()), cover, songs });
+            }
+            let page = innertube.playlist(playlist_id).await.map_err(sorry)?;
+            let subtitle = page.playlist.author.clone().or(page.playlist.song_count_text.clone()).unwrap_or_else(|| "Playlist".into());
+            Ok(Collection { title: page.playlist.title, subtitle, cover: page.playlist.thumbnail, songs: page.songs })
+        }
+    }
+}
+
+fn song_count_label(count: usize) -> String {
+    match count {
+        0 => "No songs yet".into(),
+        1 => "1 song".into(),
+        n => format!("{n} songs"),
+    }
+}
+
+// asks the user for a picture, crops it to a 720px square in playlist_covers, and updates the library
+async fn pick_and_save_cover(library: &Library, playlist_id: &str, out: &mpsc::Sender<LibraryReply>, wake: &Wake) {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Choose a playlist cover")
+        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp"])
+        .pick_file()
+        .await;
+    let Some(file) = picked else { return };
+    let source = file.path().to_path_buf();
+    let covers_dir = library.covers_dir();
+    let pid = playlist_id.to_string();
+    let saved = tokio::task::spawn_blocking(move || save_picked_cover(&covers_dir, &pid, &source))
+        .await
+        .unwrap_or_else(|_| Err("Couldn't save that picture. Try again.".into()));
+    match saved {
+        Ok(path) => {
+            library.reload().await;
+            library.set_playlist_cover(playlist_id, Some(path)).await;
+            if out.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
+                wake();
+            }
+        }
+        Err(message) => {
+            if out.send(LibraryReply::CoverError(message)).is_ok() {
+                wake();
+            }
+        }
+    }
+}
+
+// center-crops a picked image to a 720px square jpeg under playlist_covers, matching the phone's export size
+pub fn save_picked_cover(covers_dir: &Path, playlist_id: &str, source: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(source).map_err(|_| "Couldn't read that picture.".to_string())?;
+    let decoded = image::load_from_memory(&bytes).map_err(|_| "Couldn't open that picture. Try a PNG, JPEG, or WebP image.".to_string())?;
+    let square = decoded.resize_to_fill(PICKED_COVER_SIZE, PICKED_COVER_SIZE, image::imageops::FilterType::Lanczos3).to_rgb8();
+    std::fs::create_dir_all(covers_dir).map_err(|_| "Couldn't create the covers folder.".to_string())?;
+    let safe_id: String = playlist_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let dest = covers_dir.join(format!("img.{safe_id}.{stamp}.jpg"));
+    let mut out = std::fs::File::create(&dest).map_err(|_| "Couldn't save that picture.".to_string())?;
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, PICKED_COVER_QUALITY);
+    encoder.encode_image(&square).map_err(|_| "Couldn't save that picture.".to_string())?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+async fn compute_storage(library: &Library, local: &LocalMusic) -> StorageStats {
+    let tracks = local.all().await;
+    let local_bytes: u64 = tracks.iter().map(|t| t.bytes).sum();
+    let covers_bytes = dir_bytes(&library.covers_dir());
+    StorageStats {
+        library_bytes: library.store_size_bytes(),
+        local_tracks: tracks.len(),
+        local_bytes,
+        covers_bytes,
+    }
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+fn clear_covers_cache(library: &Library) -> u64 {
+    let cache = library.data_dir().join("cache");
+    let freed = dir_bytes(&cache);
+    let _ = std::fs::remove_dir_all(&cache);
+    freed
+}
+
+async fn export_user_data(library: &Library, out: &mpsc::Sender<Reply>, wake: &Wake) {
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_title("Export Mochy backup")
+        .set_file_name("mochy-backup.json")
+        .add_filter("JSON", &["json"])
+        .save_file()
+        .await
+    else {
+        return;
+    };
+    let msg = match library.export_json().await {
+        Ok(json) => match std::fs::write(file.path(), json) {
+            Ok(()) => "Exported your library and settings.".into(),
+            Err(_) => "Couldn't write the backup file.".into(),
+        },
+        Err(e) => format!("Couldn't export your data ({e})."),
+    };
+    if out.send(Reply::Toast(msg)).is_ok() {
+        wake();
+    }
+}
+
+async fn import_user_data(library: &Library, out: &mpsc::Sender<Reply>, lib_out: &mpsc::Sender<LibraryReply>, wake: &Wake) {
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_title("Import Mochy backup")
+        .add_filter("JSON", &["json"])
+        .pick_file()
+        .await
+    else {
+        return;
+    };
+    let msg = match std::fs::read_to_string(file.path()) {
+        Ok(raw) => match library.import_json(&raw).await {
+            Ok(snap) => {
+                let _ = lib_out.send(LibraryReply::Snapshot(snap));
+                let _ = out.send(Reply::Settings(library.get_settings().await));
+                "Imported your backup.".into()
+            }
+            Err(e) => format!("Couldn't import that backup ({e})."),
+        },
+        Err(_) => "Couldn't read that file.".into(),
+    };
+    if out.send(Reply::Toast(msg)).is_ok() {
+        wake();
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+// what a module is asked about, the song's name, its first artist, album and length
+fn track_of(song: &SongItem) -> modules::Track {
+    modules::Track {
+        title: song.title.clone(),
+        artist: song.artists.first().map(|a| a.name.clone()).unwrap_or_default(),
+        album: song.album.as_ref().map(|a| a.name.clone()),
+        duration_secs: song.duration,
+    }
+}
+
+// a module's stream downloads the same way as youtube's, it just never asks youtube for a fresh link
+fn start_module_stream(innertube: &Arc<InnerTube>, song_id: &str, found: modules::Found) -> Playable {
+    let info = StreamInfo {
+        url: found.url,
+        proxy_url: String::new(),
+        headers: Default::default(),
+        codec: if found.format.is_empty() { "MODULE".into() } else { found.format.to_uppercase() },
+        sample_rate: None,
+        bitrate: None,
+        loudness_db: None,
+        expires_at_unix: 0,
+        is_hls: false,
+        approx_duration: None,
+        format_label: String::new(),
+        patched_init: None,
+    };
+    let buffer = StreamBuffer::new();
+    tokio::spawn(download(innertube.clone(), song_id.to_string(), false, info, buffer.clone()));
+    Playable { buffer, duration: None, loudness_db: None }
+}
+
+// asks youtube where the song lives and starts downloading it, answering as soon as the first bytes can
+async fn start_stream(innertube: &Arc<InnerTube>, song_id: &str, high_quality: bool) -> Result<Playable, String> {
+    // youtube's player answer sometimes never comes, and past this saying so beats a song that silently never starts
+    let asked = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(song_id, high_quality)).await;
+    let info = match asked {
+        Ok(Ok(info)) => info,
+        Ok(Err(reason)) if reason.to_lowercase().contains("sign in") || reason.to_lowercase().contains("age") => {
+            return Err("YouTube wants you signed in to play this one, so it was skipped.".into());
+        }
+        Ok(Err(_)) => return Err("YouTube wouldn't hand over this song. Try again in a moment.".into()),
+        Err(_) => return Err("YouTube took too long to answer. Check your connection and try again.".into()),
+    };
+    if info.codec != "AAC" {
+        return Err("This song comes in a format the app can't play yet.".into());
+    }
+    let buffer = StreamBuffer::new();
+    let (duration, loudness_db) = (info.approx_duration, info.loudness_db);
+    tokio::spawn(download(innertube.clone(), song_id.to_string(), high_quality, info, buffer.clone()));
+    Ok(Playable { buffer, duration, loudness_db })
+}
+
+// the whole song a chunk at a time into the buffer the decoder reads from, a link that stops working is swapped for a fresh one and the download carries on from the same byte
+async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool, mut info: StreamInfo, buffer: Arc<StreamBuffer>) {
+    let mut at = 0u64;
+    let mut total: Option<u64> = None;
+    let mut refreshes = 0;
+    let mut stalls = 0;
+    loop {
+        if Arc::strong_count(&buffer) == 1 {
+            buffer.finish(false);
+            return;
+        }
+        let mut fetched = None;
+        for attempt in 0..DOWNLOAD_TRIES {
+            let mut request = innertube.http.get(&info.url).header("Range", format!("bytes={}-{}", at, at + DOWNLOAD_CHUNK - 1)).timeout(Duration::from_secs(20));
+            for (k, v) in &info.headers {
+                request = request.header(k, v);
+            }
+            match request.send().await.and_then(|r| r.error_for_status()) {
+                Ok(r) => {
+                    fetched = Some(r);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await,
+            }
+        }
+        let Some(mut response) = fetched else {
+            // the link probably ran out, so a fresh one for the same format picks up where this stopped
+            if refreshes < MAX_REFRESHES {
+                refreshes += 1;
+                innertube.invalidate_stream(&song_id).await;
+                if let Ok(Ok(fresh)) = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(&song_id, high_quality)).await {
+                    if fresh.codec == info.codec {
+                        info = fresh;
+                        continue;
+                    }
+                }
+            }
+            buffer.finish(false);
+            return;
+        };
+        // the content range header says the whole size, and a plain 200 means the server sent everything at once
+        let from_range = response.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|t| t.parse::<u64>().ok());
+        let size = from_range.or(if at == 0 { response.content_length() } else { None });
+        match (total, size) {
+            (None, Some(t)) => {
+                total = Some(t);
+                buffer.set_total(t);
+            }
+            // a fresh link to a different file would splice two songs together, so it's better to stop
+            (Some(known), Some(t)) if known != t => {
+                buffer.finish(false);
+                return;
+            }
+            _ => {}
+        }
+        let before = at;
+        let mut cut = false;
+        // a server that ignored the range sent the song from its start, so what's already here is skipped
+        let mut skip = if response.status().as_u16() == 200 { at as usize } else { 0 };
+        loop {
+            match response.chunk().await {
+                Ok(Some(bytes)) => {
+                    let fresh = &bytes[skip.min(bytes.len())..];
+                    skip -= skip.min(bytes.len());
+                    at += fresh.len() as u64;
+                    buffer.push(fresh);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    cut = true;
+                    break;
+                }
+            }
+        }
+        if total.is_none_or(|t| at >= t) && !cut {
+            buffer.finish(true);
+            return;
+        }
+        // a connection that keeps dropping without moving forward is given up on
+        stalls = if at > before { 0 } else { stalls + 1 };
+        if stalls > DOWNLOAD_TRIES {
+            buffer.finish(false);
+            return;
+        }
+    }
+}
+
+async fn fetch_image(innertube: &InnerTube, url: String, width: u32, height: u32, blur: f32) -> Option<Pixels> {
+    if let Some(path) = local_image_path(&url) {
+        return tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&path).ok()?;
+            cover_pixels(&bytes, width, height, blur, false)
+        })
+        .await
+        .ok()?;
+    }
+    let is_ytimg = url.contains("i.ytimg.com/");
+    let bytes = match fetch_bytes(innertube, &url).await {
+        Some(bytes) => bytes,
+        // not every video has a big still, so a missing one falls back to the small one that always exists
+        None if url.contains("/maxresdefault.jpg") => fetch_bytes(innertube, &url.replace("/maxresdefault.jpg", "/hqdefault.jpg")).await?,
+        None => return None,
+    };
+    tokio::task::spawn_blocking(move || cover_pixels(&bytes, width, height, blur, is_ytimg)).await.ok()?
+}
+
+// recognizes picked cover files on disk (plain paths or file uris) without touching network urls
+fn local_image_path(url: &str) -> Option<PathBuf> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return None;
+    }
+    if let Some(rest) = url.strip_prefix("file://") {
+        return (!rest.is_empty()).then(|| PathBuf::from(rest));
+    }
+    let path = Path::new(url);
+    path.is_absolute().then(|| path.to_path_buf())
+}
+
+// a cover that never answers would sit loading forever, so past the timeout it's given up on like any failed one
+async fn fetch_bytes(innertube: &InnerTube, url: &str) -> Option<Vec<u8>> {
+    let response = innertube.http.get(url).timeout(IMAGE_TIMEOUT).send().await.ok()?.error_for_status().ok()?;
+    Some(response.bytes().await.ok()?.to_vec())
+}
+
+// decoded, cropped from the middle to the box's shape (css object-fit cover), analysed and premultiplied off the main thread
+fn cover_pixels(bytes: &[u8], width: u32, height: u32, blur: f32, trim: bool) -> Option<Pixels> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let image = if trim { trim_letterbox(decoded) } else { decoded };
+    let mut filled = image.resize_to_fill(width.max(1), height.max(1), image::imageops::FilterType::CatmullRom).to_rgba8();
+    if blur > 0.0 {
+        filled = image::imageops::blur(&filled, blur);
+    }
+    let (w, h) = (filled.width(), filled.height());
+    let mut rgba = filled.into_raw();
+    let sharp = blur <= 0.0;
+    let grid = crate::images::compute_grid(w, h, &rgba);
+    let glare = sharp.then(|| crate::images::compute_glare(w, h, &rgba));
+    let theme = (sharp && w == h).then(|| crate::images::compute_theme_rgb(w, h, &rgba));
+    // premultiply in place on this worker thread so the main thread only calls write_texture
+    for p in rgba.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a < 255 {
+            p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
+            p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
+            p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
+        }
+    }
+    Some(Pixels { width: w, height: h, rgba, grid, glare, theme })
+}
+
+// video stills come 4 by 3 with black bars over and under the picture, cut off so a crop never shows them
+fn trim_letterbox(image: image::DynamicImage) -> image::DynamicImage {
+    let gray = image.to_luma8();
+    let (w, h) = gray.dimensions();
+    let dark = |y: u32| (0..w).step_by(4).all(|x| gray.get_pixel(x, y)[0] < 20);
+    let top = (0..h / 4).take_while(|&y| dark(y)).count() as u32;
+    let bottom = (0..h / 4).take_while(|&y| dark(h - 1 - y)).count() as u32;
+    // both bars or neither, so a cover that's simply dark along one edge keeps it
+    if top < 4 || bottom < 4 {
+        return image;
+    }
+    image.crop_imm(0, top, w, h - top - bottom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_image_paths_stay_separate_from_urls() {
+        assert_eq!(local_image_path("https://example.com/a.jpg"), None);
+        assert_eq!(local_image_path("http://example.com/a.jpg"), None);
+        assert_eq!(local_image_path("gt"), None);
+        assert_eq!(local_image_path("/tmp/cover.jpg"), Some(PathBuf::from("/tmp/cover.jpg")));
+        assert_eq!(local_image_path("file:///tmp/cover.jpg"), Some(PathBuf::from("/tmp/cover.jpg")));
+    }
+
+    #[test]
+    fn picked_cover_crops_to_720_square() {
+        let dir = std::env::temp_dir().join(format!("mochy-cover-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("wide.png");
+        let img = image::RgbImage::from_pixel(400, 200, image::Rgb([180, 60, 120]));
+        img.save(&src).unwrap();
+
+        let saved = save_picked_cover(&dir.join("playlist_covers"), "pl.1", &src).unwrap();
+        let bytes = std::fs::read(&saved).unwrap();
+        let out = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((out.width(), out.height()), (720, 720));
+
+        let px = cover_pixels(&bytes, 160, 160, 0.0, false).unwrap();
+        assert_eq!((px.width, px.height), (160, 160));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
