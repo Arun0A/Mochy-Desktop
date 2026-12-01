@@ -1,0 +1,423 @@
+// the toolkit on top of the engine, who's under the pointer, what's animating, what scrolled, and flexbox layout
+
+// the shell uses part of the toolkit so far, and the pages being ported will use the rest
+#![allow(dead_code)]
+
+mod anim;
+mod icons;
+mod input;
+mod layout;
+
+#[allow(unused_imports)]
+pub use anim::{damped_step, Curve, Spring};
+pub use icons::Icons;
+pub use input::Input;
+#[allow(unused_imports)]
+pub use layout::{col, div, icon, image, paint, row, text, text_paint, El, Painter};
+
+use crate::gfx::{Rect, Scene, TextSystem};
+use std::any::Any;
+use std::collections::HashMap;
+
+pub type Id = u64;
+
+#[inline]
+fn hash_str(name: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let bytes = name.as_bytes();
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        h = (h ^ u64::from_ne_bytes(chunk.try_into().unwrap())).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h ^ (bytes.len() as u64).rotate_left(32)
+}
+
+#[inline]
+pub fn id(name: &str) -> Id {
+    let h = hash_str(name);
+    h ^ (h >> 32)
+}
+
+#[inline]
+pub fn id_at(name: &str, index: usize) -> Id {
+    let h = (hash_str(name) ^ index as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    h ^ (h >> 32)
+}
+
+#[inline]
+pub fn id_pair(name: &str, a: usize, b: usize) -> Id {
+    let h = (hash_str(name) ^ a as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let h = (h ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    h ^ (h >> 32)
+}
+
+// a second id from the same box, so one element can run several animations (a hover fade and a press bounce) without them sharing a key
+pub fn sub(base: Id, part: u64) -> Id {
+    base.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(part)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Axis {
+    X,
+    Y,
+}
+
+// a box from the last frame that can take the pointer, in paint order so the last one is on top, and scroll views say which way they move
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hit {
+    pub id: Id,
+    // the part that can be pointed at, after clipping, and where the whole box is
+    pub rect: Rect,
+    pub full: Rect,
+    pub scroll: Option<Axis>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Scroll {
+    pub offset: f32,
+    pub target: f32,
+    pub max: f32,
+}
+
+// how far two fingers travel sideways to go back, and the pause that ends one swipe
+const SWIPE_BACK: f32 = 110.0;
+const SWIPE_PAUSE: f32 = 0.25;
+
+pub struct Ui {
+    pub input: Input,
+    pub icons: Icons,
+    hits: Vec<Hit>,
+    next_hits: Vec<Hit>,
+    hot: Option<Id>,
+    active: Option<Id>,
+    clicked: Option<Id>,
+    focused: Option<Id>,
+    // what a right click landed on this frame
+    context: Option<Id>,
+    // a sideways two finger swipe nothing else took, how far it's gone, when it last moved, and whether it already went back
+    swipe: f32,
+    swipe_at: f32,
+    swipe_spent: bool,
+    went_back: bool,
+    anims: anim::Anims,
+    scrolls: HashMap<Id, Scroll>,
+    // when each scroll view last moved under the wheel, so things that scroll on their own can stay out of the way
+    wheeled: HashMap<Id, f32>,
+    engine: layout::Engine,
+    // small bits of state an element keeps between frames, like a button's spring
+    memory: HashMap<Id, Box<dyn Any>>,
+    time: f32,
+    dt: f32,
+    moving: bool,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ui {
+    pub fn new() -> Self {
+        Self {
+            input: Input::default(),
+            icons: Icons::new(),
+            hits: Vec::new(),
+            next_hits: Vec::new(),
+            hot: None,
+            active: None,
+            clicked: None,
+            focused: None,
+            context: None,
+            swipe: 0.0,
+            swipe_at: 0.0,
+            swipe_spent: false,
+            went_back: false,
+            anims: anim::Anims::default(),
+            scrolls: HashMap::new(),
+            wheeled: HashMap::new(),
+            engine: layout::Engine::default(),
+            memory: HashMap::new(),
+            time: 0.0,
+            dt: 1.0 / 60.0,
+            moving: false,
+        }
+    }
+
+    // reads the pointer against last frame's boxes, so whatever was drawn on top decides hover and clicks
+    pub fn begin(&mut self, time: f32, dt: f32) {
+        self.time = time;
+        self.dt = dt;
+        self.moving = false;
+        let pointer = self.input.pointer;
+        let under = |scroll: Option<Axis>| -> Option<Id> {
+            let (x, y) = pointer?;
+            self.hits.iter().rev().find(|h| h.scroll == scroll && h.rect.contains(x, y)).map(|h| h.id)
+        };
+        self.hot = under(None);
+        let rows = under(Some(Axis::X));
+        let pages = under(Some(Axis::Y));
+
+        self.clicked = None;
+        self.context = if self.input.secondary { self.hot } else { None };
+        self.went_back = self.input.back;
+        self.track_swipe(time, rows);
+        if self.input.pressed {
+            self.active = self.hot;
+            if self.focused.is_some() && self.hot != self.focused {
+                self.focused = None;
+            }
+        }
+        if self.input.released {
+            if self.active.is_some() && self.active == self.hot {
+                self.clicked = self.active;
+            }
+            self.active = None;
+        }
+
+        // trackpad swipes apply directly so scrolling tracks the fingers one to one with no rubber band lag
+        for (target, delta) in [(rows, self.input.scroll_x_direct), (pages, self.input.scroll_direct)] {
+            if delta == 0.0 {
+                continue;
+            }
+            if let Some(id) = target {
+                if let Some(s) = self.scrolls.get_mut(&id) {
+                    let next = (s.offset + delta).clamp(0.0, s.max);
+                    s.offset = next;
+                    s.target = next;
+                    self.wheeled.insert(id, time);
+                }
+            }
+        }
+        // notched mouse wheels move the target and glide smoothly toward it
+        for (target, delta) in [(rows, self.input.wheel_x), (pages, self.input.wheel)] {
+            if delta == 0.0 {
+                continue;
+            }
+            if let Some(id) = target {
+                if let Some(s) = self.scrolls.get_mut(&id) {
+                    s.target = (s.target + delta).clamp(0.0, s.max);
+                    self.wheeled.insert(id, time);
+                }
+            }
+        }
+        // each scroll view eases toward where a wheel or auto-follow asked
+        let follow = 1.0 - (-dt * 18.0).exp();
+        for s in self.scrolls.values_mut() {
+            if (s.target - s.offset).abs() < 0.05 {
+                s.offset = s.target;
+            } else {
+                s.offset += (s.target - s.offset) * follow;
+                self.moving = true;
+            }
+        }
+    }
+
+    // seconds since the app started, for things that move on their own like a breathing cover
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+
+    // seconds since the last frame
+    pub fn dt(&self) -> f32 {
+        self.dt
+    }
+
+    // something drawn by hand is still moving, so another frame is wanted
+    pub fn keep_moving(&mut self) {
+        self.moving = true;
+    }
+
+    // a value this element keeps from frame to frame, made fresh the first time it's asked for
+    pub fn memory<T: Default + 'static>(&mut self, id: Id) -> &mut T {
+        let slot = self.memory.entry(id).or_insert_with(|| Box::new(T::default()));
+        if !slot.is::<T>() {
+            *slot = Box::new(T::default());
+        }
+        slot.downcast_mut::<T>().expect("just made the right kind")
+    }
+
+    pub fn hovered(&self, id: Id) -> bool {
+        self.hot == Some(id)
+    }
+
+    pub fn pressed(&self, id: Id) -> bool {
+        self.active == Some(id) && self.hot == Some(id)
+    }
+
+    // true while this box was pressed and the pointer is still held down, even after dragging outside it
+    pub fn dragging(&self, id: Id) -> bool {
+        self.active == Some(id) && self.input.down
+    }
+
+    pub fn clicked(&self, id: Id) -> bool {
+        self.clicked == Some(id)
+    }
+
+    // the screen box of whatever element was clicked this frame, so detail pages can grow right out of the tapped card
+    pub fn clicked_rect(&self) -> Option<Rect> {
+        self.clicked.and_then(|id| self.rect(id))
+    }
+
+    pub fn focus(&mut self, id: Id) {
+        self.focused = Some(id);
+    }
+
+    pub fn blur(&mut self) {
+        self.focused = None;
+    }
+
+    pub fn is_focused(&self, id: Id) -> bool {
+        self.focused == Some(id)
+    }
+
+    pub fn has_focus(&self) -> bool {
+        self.focused.is_some()
+    }
+
+    // focus, typing, backspace, paste and enter for a one line text field, giving back whether it changed and whether it was submitted
+    pub fn edit_text(&mut self, id: Id, value: &mut String, max_len: usize, digits_only: bool) -> (bool, bool) {
+        if self.active == Some(id) && self.input.pressed {
+            self.focused = Some(id);
+        }
+        if self.focused != Some(id) {
+            return (false, false);
+        }
+        if self.input.escape {
+            self.focused = None;
+            return (false, false);
+        }
+        let mut changed = false;
+        if self.input.backspace && value.pop().is_some() {
+            changed = true;
+        }
+        let mut append = |s: &str| {
+            for ch in s.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                if digits_only && !ch.is_ascii_digit() {
+                    continue;
+                }
+                if value.chars().count() >= max_len {
+                    break;
+                }
+                value.push(ch);
+                changed = true;
+            }
+        };
+        if !self.input.typed.is_empty() {
+            let typed = std::mem::take(&mut self.input.typed);
+            append(&typed);
+        }
+        if self.input.paste {
+            if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                append(&text);
+            }
+        }
+        let submitted = self.input.enter;
+        (changed, submitted)
+    }
+
+    // a right click, two-finger click or ctrl-click on this
+    pub fn context_clicked(&self, id: Id) -> bool {
+        self.context == Some(id)
+    }
+
+    // the mouse's back button, or two fingers swiped right across something that couldn't scroll that way
+    pub fn went_back(&self) -> bool {
+        self.went_back
+    }
+
+    // the trackpad's sideways swipes that no shelf could use add up into a back gesture, once per swipe
+    fn track_swipe(&mut self, time: f32, rows: Option<Id>) {
+        let (dx, dy) = (self.input.scroll_x_direct, self.input.scroll_direct);
+        if time - self.swipe_at > SWIPE_PAUSE {
+            self.swipe = 0.0;
+            self.swipe_spent = false;
+        }
+        if dx == 0.0 || dx.abs() < dy.abs() * 1.5 {
+            return;
+        }
+        self.swipe_at = time;
+        let taken = rows.and_then(|id| self.scrolls.get(&id)).is_some_and(|s| (dx < 0.0 && s.offset > 0.5) || (dx > 0.0 && s.offset < s.max - 0.5));
+        if taken {
+            self.swipe = 0.0;
+            return;
+        }
+        self.swipe += dx;
+        // fingers moving right scroll content toward its start, which comes in as a negative delta
+        if !self.swipe_spent && self.swipe < -SWIPE_BACK {
+            self.swipe_spent = true;
+            self.went_back = true;
+        }
+    }
+
+    // whether the pointer is over anything that takes clicks, empty window chrome drags the window instead
+    pub fn over_anything(&self) -> bool {
+        self.hot.is_some()
+    }
+
+    // where a box with this id was drawn last frame, whole and unclipped
+    pub fn rect(&self, id: Id) -> Option<Rect> {
+        self.hits.iter().rev().find(|h| h.id == id).map(|h| h.full)
+    }
+
+    // whether the pointer sits anywhere inside this box's visible rect, even over its children
+    pub fn pointer_in(&self, id: Id) -> bool {
+        let Some((x, y)) = self.input.pointer else { return false };
+        self.hits.iter().rev().find(|h| h.id == id).is_some_and(|h| h.rect.contains(x, y))
+    }
+
+    // how far a scroll view has scrolled so far
+    pub fn scroll_offset(&self, id: Id) -> f32 {
+        self.scrolls.get(&id).map_or(0.0, |s| s.offset)
+    }
+
+    // moves a scroll view's target by delta and lets it glide there, like the wheel does
+    pub fn nudge_scroll(&mut self, id: Id, delta: f32) {
+        if let Some(s) = self.scrolls.get_mut(&id) {
+            s.target = (s.target + delta).clamp(0.0, s.max);
+        }
+    }
+
+    // whether someone moved this scroll view themselves in the last few seconds
+    pub fn scrolled_recently(&self, id: Id, seconds: f32) -> bool {
+        self.wheeled.get(&id).is_some_and(|t| self.time - t < seconds)
+    }
+
+    // jumps a scroll view straight to y (clamped once its content is known), for snapshots and restoring a page
+    pub fn scroll_to(&mut self, id: Id, y: f32) {
+        let s = self.scrolls.entry(id).or_default();
+        s.target = y.clamp(0.0, s.max);
+        s.offset = s.target;
+    }
+
+    pub fn anim(&mut self, id: Id, target: f32, duration: f32, curve: Curve) -> f32 {
+        let (value, moving) = self.anims.get(id, target, duration, curve, self.time);
+        self.moving |= moving;
+        value
+    }
+
+    // 0 to 1 and back as on flips, on the ios curve
+    pub fn flag(&mut self, id: Id, on: bool, duration: f32) -> f32 {
+        self.anim(id, if on { 1.0 } else { 0.0 }, duration, Curve::Ios)
+    }
+
+    pub fn render(&mut self, scene: &mut Scene, text: &mut TextSystem, root: El<'_>, rect: Rect) {
+        let mut painter = Painter { scene, text, icons: &self.icons };
+        self.engine.run(root, rect, &mut painter, &mut self.next_hits, &mut self.scrolls);
+    }
+
+    // true while something is still moving and needs another frame
+    pub fn end(&mut self) -> bool {
+        std::mem::swap(&mut self.hits, &mut self.next_hits);
+        self.next_hits.clear();
+        self.input.end_frame();
+        self.anims.end_frame();
+        self.moving
+    }
+}
