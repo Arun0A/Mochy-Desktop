@@ -1,6 +1,6 @@
 # Mochy on Linux
 
-This guide gets Mochy running on a Linux desktop, from a release download or from source, and covers the problems people run into most.
+This guide gets Mochy running on a Linux desktop, from a package, a release download or from source, and covers the problems people run into most.
 
 Mochy works on `x86_64` and `aarch64`, under both Wayland and X11. Releases only include an `x86_64` download, so on an ARM computer (a Raspberry Pi 5, an Asahi Mac, an ARM laptop) you build it from source.
 
@@ -34,7 +34,28 @@ sudo zypper install ffmpeg     # openSUSE (from Packman)
 
 ---
 
-## Option 1: install a release download (x86_64)
+## Option 1: install the package for your distro (x86_64)
+
+Debian, Ubuntu, Fedora and Arch each get a package of their own. It puts Mochy in your app launcher and pulls in the libraries it needs.
+
+1. Download the one for your distro from the [releases page](https://github.com/ryukeicii/Mochy-Desktop/releases).
+2. Install it from the folder you downloaded it to:
+
+   ```bash
+   sudo apt install ./mochy_*_amd64.deb            # Debian, Ubuntu, Mint, Pop!_OS
+   sudo dnf install ./mochy-*.x86_64.rpm           # Fedora, Nobara
+   sudo pacman -U mochy-*-x86_64.pkg.tar.zst       # Arch, EndeavourOS, Manjaro, CachyOS
+   ```
+
+3. Open Mochy from your app launcher, or run `mochy` in a terminal.
+
+The `.rpm` uses Fedora's package names, so on openSUSE use Option 2 instead.
+
+---
+
+## Option 2: install the release tarball (x86_64)
+
+This works on any distro.
 
 1. Download `Mochy-<version>-linux-x64.tar.gz` from the [releases page](https://github.com/ryukeicii/Mochy-Desktop/releases).
 2. Unpack it and put the three files where your desktop looks for apps:
@@ -53,7 +74,7 @@ If the launcher entry doesn't start the app, `~/.local/bin` probably isn't on yo
 
 ---
 
-## Option 2: build from source
+## Option 3: build from source
 
 This works on any distro and is the only option on ARM.
 
@@ -89,7 +110,8 @@ A build from source has no Last.fm or Discord keys built in, so you add your own
 
 ## Updating
 
-- **Release download:** Mochy checks GitHub for new versions and can update itself, as long as it can write to the folder it lives in (it can in `~/.local/bin`).
+- **Package:** Mochy tells you when there's a new version. Download the new package and install it the same way as the first time, your library stays.
+- **Release tarball:** Mochy checks GitHub for new versions and can update itself, as long as it can write to the folder it lives in (it can in `~/.local/bin`).
 - **Built from source:** pull the new code and run the script again:
 
   ```bash
@@ -100,6 +122,16 @@ A build from source has no Last.fm or Discord keys built in, so you add your own
 ---
 
 ## Removing Mochy
+
+If you installed a package, remove it with your package manager:
+
+```bash
+sudo apt remove mochy      # Debian, Ubuntu
+sudo dnf remove mochy      # Fedora
+sudo pacman -R mochy       # Arch
+```
+
+If you installed the tarball or built it yourself, delete the three files:
 
 ```bash
 rm ~/.local/bin/mochy

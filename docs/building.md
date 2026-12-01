@@ -230,7 +230,7 @@ CARGO_TARGET_DIR=../native/target cargo test
 
 ## Making a release
 
-**On GitHub.** Push a tag that starts with `v`, like `v1.0.1`. The release workflow builds Windows x64 and x86, macOS Apple Silicon and universal, and Linux x64, then attaches them all to a GitHub release. The keys come from the repository secrets `LASTFM_API_KEY`, `LASTFM_SECRET` and `DISCORD_CLIENT_ID`.
+**On GitHub.** Push a tag that starts with `v`, like `v1.0.1`. The release workflow builds Windows x64 and x86, macOS Apple Silicon, Intel and universal, and Linux x64 as a tarball plus a `.deb`, an `.rpm` and an Arch package. Each package is installed on a clean Debian, Ubuntu, Fedora and Arch first, and only when all of that passes are the files attached to a GitHub release. The package recipe is `scripts/nfpm.yaml`. The keys come from the repository secrets `LASTFM_API_KEY`, `LASTFM_SECRET` and `DISCORD_CLIENT_ID`.
 
 **From an Intel Mac.** `scripts/release-from-mac.sh` builds macOS Intel and Apple Silicon plus Windows 64-bit and 32-bit into `dist/`. The Intel build is the Mac's own, so run it on an Intel Mac.
 

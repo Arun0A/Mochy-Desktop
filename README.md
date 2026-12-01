@@ -67,10 +67,13 @@ Mochy Desktop is the computer version of [Mochy Music](https://github.com/realid
 | **Old 32-bit Windows** | `Mochy-<version>-win32.exe` or `Mochy-<version>-windows-x86.zip` |
 | **Mac with Apple Silicon (M1 and newer)** | `Mochy-<version>-arm64.dmg` |
 | **Intel Mac** | `Mochy-<version>-x86_64.dmg`, or `Mochy-<version>-universal.dmg` which runs on both |
-| **Linux (x64)** | `Mochy-<version>-linux-x64.tar.gz`, then follow the [Linux guide](docs/linux.md) |
+| **Debian, Ubuntu, Mint, Pop!_OS** | `mochy_<version>_amd64.deb` |
+| **Fedora, Nobara** | `mochy-<version>-1.x86_64.rpm` |
+| **Arch, EndeavourOS, Manjaro, CachyOS** | `mochy-<version>-1-x86_64.pkg.tar.zst` |
+| **Any other Linux (x64)** | `Mochy-<version>-linux-x64.tar.gz` |
 | **Linux on ARM** | Build it yourself, see [How to build it yourself](#how-to-build-it-yourself) |
 
-On a Mac, open the `.dmg` and drag Mochy into Applications.
+On a Mac, open the `.dmg` and drag Mochy into Applications. On Linux, the [Linux guide](docs/linux.md) shows how to install each one. The Linux packages don't update themselves, so grab the new one the same way when there's an update.
 
 > [!TIP]
 > Only download Mochy from the releases page of this repo. A random link somewhere else could be a modified app, and then your logins would not be safe, pls avoid those.
