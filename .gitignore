@@ -4,13 +4,7 @@ target/
 # packaged release installers and binaries (.dmg, .exe, etc.)
 dist/
 
-# tauri regenerates these capability schemas on every build
-src-tauri/gen/schemas/
-
-# unmerged scratch work that stays on this machine
-.build-parts/
-
-# ai assistant notes and settings
+# yes we use ai
 .claude/
 CLAUDE.md
 CLAUDE.local.md
